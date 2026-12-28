@@ -167,9 +167,9 @@ Why NFSv4.2 for both kinds of share:
 ## Limits (read this)
 
 * **The cluster PID needs the patched gvx.** `nix build .#distgvx` includes
-  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID. A plain
-  `go build` uses the gvx module version and the guest keeps local PIDs;
-  `$DISTGVX_PID` still carries the cluster PID there.
+  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID.   A plain `go build` uses the gvx module version and the guest keeps local PIDs;
+  `$DISTGVX_PID` still carries the cluster PID there. Patch `0002` also orders
+  `logs`: without it, stdout and stderr can interleave out of order.
 * One container per node agent. A machine that needs two containers starts two
   agents with different `-container`, `-state-dir` and `-meta-dir`. Shares and
   the image are fixed when the agent starts; a new share needs a restart.
@@ -182,7 +182,11 @@ Why NFSv4.2 for both kinds of share:
 * `distgvx run -i` sends stdin until EOF, up to 1 MiB, then closes it. There is
   no live stream, so a TTY program cannot read after that input ends. Bigger
   input belongs in a shared file.
-* stdout and stderr come from two channels. Bytes from one stream keep their
-  order, but a mix of both streams can appear in a different order in `logs`.
+* stdout and stderr come from two channels, so their records can reach the
+  agent out of order. gvx patch `0002` numbers every write, and the agent puts
+  the records back in write order. This needs the patched gvx, so
+  `nix build .#distgvx` keeps the order and a plain `go build` does not.
+  `-runtime=host` keeps no order either, because the two host pipes are read
+  separately.
 * Not implemented yet: checkpoint/restore, live migration, a shared read-write
   rootfs overlay, multi-coordinator failover.

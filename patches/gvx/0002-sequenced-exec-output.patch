@@ -1,0 +1,186 @@
+diff -ruN a/pkg/gvx/control/types.go b/pkg/gvx/control/types.go
+--- a/pkg/gvx/control/types.go	2026-12-28 18:56:33.495554873 +1100
++++ b/pkg/gvx/control/types.go	2026-12-28 18:56:33.628554395 +1100
+@@ -430,6 +430,12 @@
+ 	// have inside the sandbox. distgvx sets it to the cluster PID, so
+ 	// getpid(), /proc entries, kill() and wait4() all use the cluster PID.
+ 	ProjectedPID int32 `json:"projected_pid,omitempty"`
++
++	// SequencedOutput, when set, prefixes each stdout and stderr write with
++	// a frame header that carries a sequence number. The two streams stay
++	// separate, and a reader can sort the frames back into the order that
++	// the guest wrote them. See SequencedOutputFrame.
++	SequencedOutput bool `json:"sequenced_output,omitempty"`
+ }
+ 
+ // ExecStartResponse reports the spawned guest PID.
+diff -ruN a/pkg/gvx/control_exec.go b/pkg/gvx/control_exec.go
+--- a/pkg/gvx/control_exec.go	2026-12-28 18:56:33.493554881 +1100
++++ b/pkg/gvx/control_exec.go	2026-12-28 18:56:33.627554398 +1100
+@@ -17,6 +17,7 @@
+ import (
+ 	"cmp"
+ 	"context"
++	"encoding/binary"
+ 	"encoding/json"
+ 	"io"
+ 	"runtime"
+@@ -27,6 +28,7 @@
+ 	"time"
+ 
+ 	"z.gfire.dev/gvx/pkg/abi/linux"
++	"z.gfire.dev/gvx/pkg/atomicbitops"
+ 	gvcontext "z.gfire.dev/gvx/pkg/context"
+ 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+ 	"z.gfire.dev/gvx/pkg/gvx/control"
+@@ -170,12 +172,30 @@
+ 	return out
+ }
+ 
++// SequencedOutputFrame is the header that precedes every payload on an exec
++// stdout or stderr channel when ExecStartRequest.SequencedOutput is set.
++//
++// Magic is SequencedOutputMagic, then a sequence number and the payload length
++// follow, all as 4-byte big-endian values. The sequence number starts at 1 and
++// counts the writes of both streams together, so a reader can sort the frames
++// of the two channels back into the order that the guest wrote them.
++const (
++	// SequencedOutputMagic marks a sequenced output frame. Payload bytes that
++	// do not start with it belong to an unsequenced stream.
++	SequencedOutputMagic uint32 = 0x44564758 // "DGVX"
++	// SequencedOutputHeaderLen is the size of the header before the payload.
++	SequencedOutputHeaderLen = 12
++)
++
+ type streamOutWriter struct {
+ 	ctx      context.Context
+ 	stream   *control.Stream
+ 	ch       control.Channel
+ 	mu       sync.Mutex
+ 	disabled bool
++	// seq, when non-nil, numbers every write of this exec session. Both
++	// stream writers of one session share it.
++	seq *atomicbitops.Uint32
+ }
+ 
+ func (w *streamOutWriter) Write(p []byte) (int, error) {
+@@ -185,12 +205,26 @@
+ 	if disabled {
+ 		return len(p), nil
+ 	}
+-	if err := w.stream.WriteData(w.ctx, w.ch, p, false); err != nil {
++	frame := p
++	if w.seq != nil {
++		frame = sequencedOutputFrame(w.seq.Add(1), p)
++	}
++	if err := w.stream.WriteData(w.ctx, w.ch, frame, false); err != nil {
+ 		return 0, err
+ 	}
+ 	return len(p), nil
+ }
+ 
++// sequencedOutputFrame builds one frame: magic, sequence number, length, data.
++func sequencedOutputFrame(seq uint32, p []byte) []byte {
++	frame := make([]byte, SequencedOutputHeaderLen+len(p))
++	binary.BigEndian.PutUint32(frame[0:4], SequencedOutputMagic)
++	binary.BigEndian.PutUint32(frame[4:8], seq)
++	binary.BigEndian.PutUint32(frame[8:12], uint32(len(p)))
++	copy(frame[SequencedOutputHeaderLen:], p)
++	return frame
++}
++
+ func (w *streamOutWriter) detach() {
+ 	w.mu.Lock()
+ 	w.disabled = true
+@@ -317,12 +351,18 @@
+ 
+ 	execCtx, execCancel := context.WithCancel(context.Background())
+ 	if !req.Detach {
+-		streamOut = &streamOutWriter{ctx: ctx, stream: stream, ch: control.ChannelStdout}
++		// One counter for both streams, so the numbers give the write order
++		// of stdout and stderr together.
++		var outputSeq *atomicbitops.Uint32
++		if req.SequencedOutput {
++			outputSeq = new(atomicbitops.Uint32)
++		}
++		streamOut = &streamOutWriter{ctx: ctx, stream: stream, ch: control.ChannelStdout, seq: outputSeq}
+ 		outWriter = streamOut
+ 		if req.TTY {
+ 			errWriter = streamOut
+ 		} else {
+-			streamErr = &streamOutWriter{ctx: ctx, stream: stream, ch: control.ChannelStderr}
++			streamErr = &streamOutWriter{ctx: ctx, stream: stream, ch: control.ChannelStderr, seq: outputSeq}
+ 			errWriter = streamErr
+ 		}
+ 		if req.Stdin {
+diff -ruN a/pkg/gvx/control_output_seq_test.go b/pkg/gvx/control_output_seq_test.go
+--- a/pkg/gvx/control_output_seq_test.go	1970-01-01 10:00:00.000000000 +1000
++++ b/pkg/gvx/control_output_seq_test.go	2026-12-28 18:56:33.627554398 +1100
+@@ -0,0 +1,67 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package gvx
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++
++	"z.gfire.dev/gvx/pkg/atomicbitops"
++)
++
++func TestSequencedOutputFrameCarriesSequenceAndPayload(t *testing.T) {
++	payload := []byte("hello\n")
++	frame := sequencedOutputFrame(7, payload)
++	if len(frame) != SequencedOutputHeaderLen+len(payload) {
++		t.Fatalf("frame is %d bytes, want %d", len(frame), SequencedOutputHeaderLen+len(payload))
++	}
++	if got := binary.BigEndian.Uint32(frame[0:4]); got != SequencedOutputMagic {
++		t.Errorf("magic = %#x, want %#x", got, SequencedOutputMagic)
++	}
++	if got := binary.BigEndian.Uint32(frame[4:8]); got != 7 {
++		t.Errorf("sequence = %d, want 7", got)
++	}
++	if got := binary.BigEndian.Uint32(frame[8:12]); got != uint32(len(payload)) {
++		t.Errorf("length = %d, want %d", got, len(payload))
++	}
++	if got := frame[SequencedOutputHeaderLen:]; !bytes.Equal(got, payload) {
++		t.Errorf("payload = %q, want %q", got, payload)
++	}
++}
++
++func TestSequencedOutputFrameOfEmptyWrite(t *testing.T) {
++	frame := sequencedOutputFrame(1, nil)
++	if len(frame) != SequencedOutputHeaderLen {
++		t.Fatalf("frame is %d bytes, want only the header", len(frame))
++	}
++	if got := binary.BigEndian.Uint32(frame[8:12]); got != 0 {
++		t.Errorf("length = %d, want 0", got)
++	}
++}
++
++// TestStreamOutWriterNumbersBothStreams checks the property that makes sorting
++// work: the stdout and stderr writers of one exec session share one counter, so
++// the numbers never collide and never go backwards.
++func TestStreamOutWriterNumbersBothStreams(t *testing.T) {
++	seq := new(atomicbitops.Uint32)
++	for i := 1; i <= 5; i++ {
++		w := streamOutWriter{seq: seq}
++		frame := sequencedOutputFrame(w.seq.Add(1), []byte{byte(i)})
++		if got := binary.BigEndian.Uint32(frame[4:8]); got != uint32(i) {
++			t.Fatalf("write %d has sequence %d", i, got)
++		}
++	}
++}

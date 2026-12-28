@@ -1,22 +1,21 @@
-diff -ruN gvxorig/pkg/gvx/control/types.go gvxpatch/pkg/gvx/control/types.go
---- a/pkg/gvx/control/types.go	2026-12-28 17:10:53.538261819 +1100
-+++ b/pkg/gvx/control/types.go	2026-12-28 17:00:09.640216339 +1100
-@@ -420,7 +420,11 @@
- 	// "uid:gid", or "host" on Unix sandboxes with HostIdentity or perms=host).
- 	User       string `json:"user,omitempty"`
- 	Stdin      bool   `json:"stdin,omitempty"`
--	TTY        bool   `json:"tty,omitempty"`
+diff -ruN a/pkg/gvx/control/types.go b/pkg/gvx/control/types.go
+--- a/pkg/gvx/control/types.go	2026-12-28 18:55:38.666752153 +1100
++++ b/pkg/gvx/control/types.go	2026-12-28 18:55:38.800751670 +1100
+@@ -425,6 +425,11 @@
+ 	Cols       uint16 `json:"cols,omitempty"`
+ 	Detach     bool   `json:"detach,omitempty"`
+ 	Privileged *bool  `json:"privileged,omitempty"`
++
 +	// ProjectedPID, when non-zero, is the identifier the new process must
 +	// have inside the sandbox. distgvx sets it to the cluster PID, so
 +	// getpid(), /proc entries, kill() and wait4() all use the cluster PID.
 +	ProjectedPID int32 `json:"projected_pid,omitempty"`
-+	TTY          bool  `json:"tty,omitempty"`
- 	Rows       uint16 `json:"rows,omitempty"`
- 	Cols       uint16 `json:"cols,omitempty"`
- 	Detach     bool   `json:"detach,omitempty"`
-diff -ruN gvxorig/pkg/gvx/control_exec.go gvxpatch/pkg/gvx/control_exec.go
---- a/pkg/gvx/control_exec.go	2026-12-28 17:10:53.539261815 +1100
-+++ b/pkg/gvx/control_exec.go	2026-12-28 17:00:24.651171461 +1100
+ }
+ 
+ // ExecStartResponse reports the spawned guest PID.
+diff -ruN a/pkg/gvx/control_exec.go b/pkg/gvx/control_exec.go
+--- a/pkg/gvx/control_exec.go	2026-12-28 18:55:38.669752142 +1100
++++ b/pkg/gvx/control_exec.go	2026-12-28 18:55:38.798751678 +1100
 @@ -392,7 +392,25 @@
  		TTY:                  procTTY,
  	}
@@ -43,22 +42,140 @@ diff -ruN gvxorig/pkg/gvx/control_exec.go gvxpatch/pkg/gvx/control_exec.go
  	fdTable.DecRef(sctx)
  	releaseVFS()
  	if err != nil {
-diff -ruN gvxorig/pkg/gvx/sandbox.go gvxpatch/pkg/gvx/sandbox.go
---- a/pkg/gvx/sandbox.go	2026-12-28 17:10:53.530261848 +1100
-+++ b/pkg/gvx/sandbox.go	2026-12-28 17:00:09.632216363 +1100
-@@ -141,6 +141,9 @@
+diff -ruN a/pkg/gvx/sandbox.go b/pkg/gvx/sandbox.go
+--- a/pkg/gvx/sandbox.go	2026-12-28 18:55:38.670752138 +1100
++++ b/pkg/gvx/sandbox.go	2026-12-28 18:55:38.798751678 +1100
+@@ -141,6 +141,7 @@
  	controlSrv           *control.Server
  	controlDrain         <-chan struct{} // protected by mu
  	execMu               sync.Mutex
-+	// pidMu serializes ReserveTID with CreateProcess, so a projected PID
-+	// cannot go to another exec session.
-+	pidMu                sync.Mutex
++	pidMu                sync.Mutex // holds a projected PID for CreateProcess
  	execReserved         int
  	execSessions         map[int32]*execSession
  	nextStdioMinor       atomic.Uint32
-diff -ruN gvxorig/pkg/sentry/kernel/task_start.go gvxpatch/pkg/sentry/kernel/task_start.go
---- a/pkg/sentry/kernel/task_start.go	2026-12-28 17:10:53.600261598 +1100
-+++ b/pkg/sentry/kernel/task_start.go	2026-12-28 16:59:42.564297289 +1100
+diff -ruN a/pkg/sentry/kernel/projected_pid_test.go b/pkg/sentry/kernel/projected_pid_test.go
+--- a/pkg/sentry/kernel/projected_pid_test.go	1970-01-01 10:00:00.000000000 +1000
++++ b/pkg/sentry/kernel/projected_pid_test.go	2026-12-28 18:55:38.841751523 +1100
+@@ -0,0 +1,116 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package kernel
++
++import (
++	"errors"
++	"testing"
++
++	"z.gfire.dev/gvx/pkg/errors/linuxerr"
++)
++
++// newReserveTIDNamespace returns a root PID namespace with its owning TaskSet,
++// which ReserveTID and allocateTID need for the namespace lock.
++func newReserveTIDNamespace() *PIDNamespace {
++	ns := NewRootPIDNamespace(nil)
++	newTaskSet(ns)
++	return ns
++}
++
++func TestReserveTIDRejectsBadIdentifiers(t *testing.T) {
++	ns := newReserveTIDNamespace()
++	for _, tid := range []int32{-1, 0, int32(initTID), TasksLimit + 1} {
++		if err := ns.ReserveTID(tid); !errors.Is(err, linuxerr.EINVAL) {
++			t.Errorf("ReserveTID(%d) = %v, want EINVAL", tid, err)
++		}
++		if ns.wantedTID != 0 {
++			t.Errorf("ReserveTID(%d) left a reservation (%d) after an error", tid, ns.wantedTID)
++		}
++	}
++}
++
++func TestReserveTIDRejectsATakenIdentifier(t *testing.T) {
++	ns := newReserveTIDNamespace()
++	ns.tasks[7] = &Task{}
++	if err := ns.ReserveTID(7); !errors.Is(err, linuxerr.EEXIST) {
++		t.Errorf("ReserveTID(7) on a taken TID = %v, want EEXIST", err)
++	}
++	if ns.wantedTID != 0 {
++		t.Errorf("ReserveTID(7) reserved a taken TID (%d)", ns.wantedTID)
++	}
++}
++
++func TestAllocateTIDUsesTheReservationOnce(t *testing.T) {
++	ns := newReserveTIDNamespace()
++	if err := ns.ReserveTID(4242); err != nil {
++		t.Fatalf("ReserveTID(4242) = %v", err)
++	}
++	tid, err := ns.allocateTID()
++	if err != nil {
++		t.Fatalf("allocateTID() = %v", err)
++	}
++	if tid != 4242 {
++		t.Errorf("allocateTID() = %d, want the reserved 4242", tid)
++	}
++	if ns.wantedTID != 0 {
++		t.Errorf("the reservation was not cleared after use: %d", ns.wantedTID)
++	}
++	tid, err = ns.allocateTID()
++	if err != nil {
++		t.Fatalf("second allocateTID() = %v", err)
++	}
++	if tid == 4242 {
++		t.Errorf("the reserved TID 4242 was handed out twice")
++	}
++}
++
++func TestClearReservedTIDDropsTheReservation(t *testing.T) {
++	ns := newReserveTIDNamespace()
++	if err := ns.ReserveTID(900); err != nil {
++		t.Fatalf("ReserveTID(900) = %v", err)
++	}
++	ns.ClearReservedTID()
++	if ns.wantedTID != 0 {
++		t.Fatalf("ClearReservedTID left %d", ns.wantedTID)
++	}
++	tid, err := ns.allocateTID()
++	if err != nil {
++		t.Fatalf("allocateTID() = %v", err)
++	}
++	if tid == 900 {
++		t.Errorf("a cleared reservation was still used (tid = %d)", tid)
++	}
++}
++
++// TestAllocateTIDFallsBackWhenTheReservationWasTaken covers the window between
++// ReserveTID and CreateProcess: if another task gets the number first,
++// allocateTID must hand out a free one instead of failing.
++func TestAllocateTIDFallsBackWhenTheReservationWasTaken(t *testing.T) {
++	ns := newReserveTIDNamespace()
++	if err := ns.ReserveTID(11); err != nil {
++		t.Fatalf("ReserveTID(11) = %v", err)
++	}
++	ns.tasks[11] = &Task{}
++	tid, err := ns.allocateTID()
++	if err != nil {
++		t.Fatalf("allocateTID() = %v", err)
++	}
++	if tid == 11 {
++		t.Errorf("allocateTID() reused the taken TID 11")
++	}
++	if ns.wantedTID != 0 {
++		t.Errorf("allocateTID left the fallen-back reservation set: %d", ns.wantedTID)
++	}
++}
+diff -ruN a/pkg/sentry/kernel/task_start.go b/pkg/sentry/kernel/task_start.go
+--- a/pkg/sentry/kernel/task_start.go	2026-12-28 18:55:38.718751966 +1100
++++ b/pkg/sentry/kernel/task_start.go	2026-12-28 18:55:38.841751523 +1100
 @@ -557,6 +557,25 @@
  		// terminated." - pid_namespaces(7)
  		return 0, linuxerr.ENOMEM
@@ -107,9 +224,9 @@ diff -ruN gvxorig/pkg/sentry/kernel/task_start.go gvxpatch/pkg/sentry/kernel/tas
  			ns.last = tid
  			return tid, nil
  		}
-diff -ruN gvxorig/pkg/sentry/kernel/threads.go gvxpatch/pkg/sentry/kernel/threads.go
---- a/pkg/sentry/kernel/threads.go	2026-12-28 17:10:53.600261598 +1100
-+++ b/pkg/sentry/kernel/threads.go	2026-12-28 17:00:51.905089979 +1100
+diff -ruN a/pkg/sentry/kernel/threads.go b/pkg/sentry/kernel/threads.go
+--- a/pkg/sentry/kernel/threads.go	2026-12-28 18:55:38.718751966 +1100
++++ b/pkg/sentry/kernel/threads.go	2026-12-28 18:55:38.841751523 +1100
 @@ -19,6 +19,7 @@
  
  	"z.gfire.dev/gvx/pkg/atomicbitops"

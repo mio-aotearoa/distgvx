@@ -233,7 +233,37 @@ func (a *Agent) postExit(pid int32, code int, sig int32, errText string) {
 	<-a.sem
 }
 
+// seqSink is a Sink that can use the write order of a sequenced output stream.
+type seqSink interface {
+	LogSeq(stream string, seq uint32, data []byte)
+}
+
+// logRecord passes one output record to a sink. A record with a sequence
+// number goes to LogSeq when the sink keeps order; every other sink gets the
+// plain stream call.
+func logRecord(sink Sink, stream string, seq uint32, data []byte) {
+	if seq != 0 {
+		if ss, ok := sink.(seqSink); ok {
+			ss.LogSeq(stream, seq, data)
+			return
+		}
+	}
+	sink.Log(stream, data)
+}
+
+const (
+	// reorderWait is how long a recorded gap in the output sequence waits for
+	// the missing records before the sink sends past it.
+	reorderWait = 250 * time.Millisecond
+	// maxReorderRecords bounds the records that wait for a missing one.
+	maxReorderRecords = 512
+)
+
 // logSink batches output and sends it to the coordinator.
+//
+// stdout and stderr are two streams, so their records can reach the agent out
+// of order. When gvx numbers the writes (patch 0002), LogSeq puts the records
+// back in write order before they are sent.
 type logSink struct {
 	a    *Agent
 	pid  int32
@@ -241,6 +271,13 @@ type logSink struct {
 	buf  []api.LogRecord
 	once sync.Once
 	done chan struct{}
+
+	// seq is true once a numbered record arrived. pending holds records that
+	// wait for the numbers below them; next is the number to send next.
+	seq      bool
+	pending  map[uint32]api.LogRecord
+	next     uint32
+	gapSince time.Time
 }
 
 func (s *logSink) loop() {
@@ -262,15 +299,90 @@ func (s *logSink) Log(stream string, data []byte) {
 	}
 	s.mu.Lock()
 	s.buf = append(s.buf, api.LogRecord{Stream: stream, Data: data})
-	n := len(s.buf)
+	n := len(s.buf) + len(s.pending)
 	s.mu.Unlock()
 	if n >= 64 {
 		s.flush()
 	}
 }
 
-func (s *logSink) flush() {
+// LogSeq takes one numbered record. Records wait in map order until the
+// numbers below them arrive, so the coordinator sees the guest write order.
+func (s *logSink) LogSeq(stream string, seq uint32, data []byte) {
 	s.mu.Lock()
+	if !s.seq {
+		// Numbering starts at 1 for every process, so the sink starts
+		// there too, even when a later record arrives first.
+		s.seq = true
+		s.next = 1
+	}
+	if seq < s.next {
+		// A duplicate or a record from an earlier reordered batch.
+		s.mu.Unlock()
+		return
+	}
+	if s.pending == nil {
+		s.pending = make(map[uint32]api.LogRecord)
+	}
+	s.pending[seq] = api.LogRecord{Stream: stream, Data: data}
+	n := len(s.buf) + len(s.pending)
+	s.mu.Unlock()
+	if n >= 64 {
+		s.flush()
+	}
+}
+
+// collectOrderedLocked moves the records that can be sent now from pending to
+// buf, in sequence order. A missing number is skipped after reorderWait, so one
+// lost record cannot hold the rest for ever. force sends what is left.
+func (s *logSink) collectOrderedLocked(force bool) {
+	for {
+		if rec, ok := s.pending[s.next]; ok {
+			if len(rec.Data) > 0 {
+				s.buf = append(s.buf, rec)
+			}
+			delete(s.pending, s.next)
+			s.next++
+			s.gapSince = time.Time{}
+			continue
+		}
+		if len(s.pending) == 0 {
+			s.gapSince = time.Time{}
+			return
+		}
+		oldest := s.next
+		for seq := range s.pending {
+			if seq < oldest {
+				oldest = seq
+			}
+		}
+		if force || len(s.pending) >= maxReorderRecords ||
+			(!s.gapSince.IsZero() && time.Since(s.gapSince) >= reorderWait) {
+			rec := s.pending[oldest]
+			if len(rec.Data) > 0 {
+				s.buf = append(s.buf, rec)
+			}
+			delete(s.pending, oldest)
+			s.next = oldest + 1
+			s.gapSince = time.Time{}
+			continue
+		}
+		if s.gapSince.IsZero() {
+			s.gapSince = time.Now()
+		}
+		return
+	}
+}
+
+func (s *logSink) flush() {
+	s.flushWith(false)
+}
+
+func (s *logSink) flushWith(force bool) {
+	s.mu.Lock()
+	if s.seq {
+		s.collectOrderedLocked(force)
+	}
 	if len(s.buf) == 0 {
 		s.mu.Unlock()
 		return
@@ -289,7 +401,7 @@ func (s *logSink) flush() {
 // loop. It is safe to call from the runtime goroutine.
 func (s *logSink) Exit(code int, sig int32, errText string) {
 	s.once.Do(func() {
-		s.flush()
+		s.flushWith(true)
 		close(s.done)
 		s.a.postExit(s.pid, code, sig, errText)
 	})

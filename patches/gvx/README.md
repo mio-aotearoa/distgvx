@@ -14,8 +14,9 @@ name order.
 
 The distgvx package is built against that patched source: the vendored gvx
 directory is replaced before the build, so `nix build .#distgvx` ships the
-patch. A plain `go build` in this repo uses the gvx module version, which
-ignores `projected_pid`; use `nix develop .#gvx` to get the patched path.
+patches. A plain `go build` in this repo uses the gvx module version, which
+ignores `projected_pid` and `sequenced_output`; the guest then keeps its own
+PIDs and `logs` can interleave the two streams.
 
 Rules for a patch:
 
@@ -63,16 +64,62 @@ or for one already in use, fails with a clear error.
 PID, so the numbers are unique cluster-wide, but the Sentry only knows the
 processes in its own sandbox.
 
-**Open.** This patch has no upstream unit test yet. Rule 3 above asks for one;
-add `pkg/sentry/kernel` coverage for `ReserveTID` and `allocateTID` when the
-reservation is taken or out of range. The live acceptance above is the current
-proof.
+**Why not in `distgvx`.** The identifier is allocated by the Sentry's PID
+namespace, deep below the control API. No host-side call can choose it.
+
+**Test.** `pkg/sentry/kernel/projected_pid_test.go` covers a TID below init, a
+TID above `TasksLimit`, a taken TID, a reservation used once, a cleared
+reservation, and a reservation that another task takes first:
+
+```sh
+go test ./pkg/sentry/kernel -run 'TestReserveTID|TestAllocateTID|TestClearReservedTID'
+```
+
+## 0002: keep the write order of stdout and stderr (`0002-sequenced-exec-output.patch`)
+
+**Problem.** gvx sends stdout on one channel and stderr on another, and reads
+them on the host with two goroutines. The bytes of one stream keep their order,
+but a program that writes to both gets `logs` records in a different order. On a
+synthetic test (400 writes to each stream) 80 of 800 records came out of order.
+
+**How.** `exec.start` takes `sequenced_output`. When it is set, every write of
+both streams gets a frame: magic `DGVX`, a sequence number and the payload
+length, each 4 bytes big-endian, then the payload (`SequencedOutputFrame`). One
+counter counts the writes of both streams, so a reader can sort the frames back
+into write order. A reader that does not ask for frames sees plain bytes, so
+nothing changes for other users of the control API.
+
+Files:
+
+* `pkg/gvx/control/types.go` — `ExecStartRequest.SequencedOutput`.
+* `pkg/gvx/control_exec.go` — `SequencedOutputMagic`,
+  `SequencedOutputHeaderLen`, `sequencedOutputFrame`, and the shared counter in
+  `streamOutWriter`.
+
+**Test.** `pkg/gvx/control_output_seq_test.go` checks the frame header, an empty
+write, and the shared counter:
+
+```sh
+go test ./pkg/gvx -run 'TestSequencedOutput|TestStreamOutWriter'
+```
+
+**Acceptance (checked live with `-backend=kvm`).** 800 alternating writes came
+back in write order with the patch and out of order 80 times without it. The
+agent side of the codec has its own test in `internal/agent/output_seq_test.go`.
+
+**Limit.** A frame is added to every write, so a program that writes one byte at
+a time pays 12 bytes per byte on the control channel. This is a log channel, not
+a data path.
+
+**Why not in `distgvx`.** The order is lost inside the Sentry: the guest writes
+reach the host writers from two separate stdio devices, so only the code that
+writes the channel can number a write.
 
 ## Planned
 
 These are the changes that the current design needs but does not have yet.
 
-### 0002: a read-only `/distgvx` in the sandbox
+### 0003: a read-only `/distgvx` in the sandbox
 
 **Problem.** The cluster view (node list, process table, shares) is only
 reachable from the CLI on the host.
@@ -87,7 +134,7 @@ at `/distgvx` and refresh the files from the agent. Rejected for now: after
 host lockdown the agent cannot write new files, and `fs.import` per refresh is
 too slow.
 
-### 0003: a shared, node-independent rootfs digest
+### 0004: a shared, node-independent rootfs digest
 
 **Problem.** Two nodes with different image digests can disagree about `/bin`,
 which breaks the "one filesystem" contract for everything outside the shares.

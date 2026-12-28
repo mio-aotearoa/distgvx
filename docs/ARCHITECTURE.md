@@ -105,9 +105,18 @@ channel, so the guest reads EOF when the input ends. Input bigger than 1 MiB
 belongs in a shared file.
 
 stdout and stderr are captured from two separate channels. Bytes from one
-stream keep their order, but when a program writes to both, `logs` can show
-the two streams in an order that differs from the program. Each record has a
-stream tag (`stdout`, `stderr`), so a reader can tell them apart.
+stream keep their order, but when a program writes to both, the two channels
+reach the agent in any order. gvx patch `0002` fixes this: `exec.start` takes
+`sequenced_output`, and every write then carries a header with a sequence
+number that counts both streams (`gvx.SequencedOutputFrame`). The agent sorts
+the records by that number before it sends them (`internal/agent/output_seq.go`,
+`logSink.LogSeq`). A missing number waits `reorderWait` (250 ms) and is then
+skipped, so one lost record cannot hold the rest.
+
+The stream tag stays: each record is still `stdout` or `stderr`. An unpatched
+gvx sends plain bytes, and the agent then passes them on unchanged, so the order
+of a mix of both streams is not kept. `-runtime=host` also keeps no order: the
+two host pipes are read by two goroutines, and Go gives no shared order.
 
 ## 5. Unified filesystem contract
 

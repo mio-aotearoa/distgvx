@@ -146,13 +146,16 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 	return r, nil
 }
 
-// execStartRequest adds the distgvx patch 0001 field to the gvx request. The
-// embedded struct keeps the other fields in the same JSON. An unpatched gvx
-// ignores the unknown field, so distgvx also builds against upstream gvx; only
-// the PID projection needs the patch.
+// execStartRequest adds the fields of the distgvx gvx patches to the gvx
+// request. The embedded struct keeps the other fields in the same JSON. An
+// unpatched gvx ignores the unknown fields, so distgvx also builds against
+// upstream gvx; the PID projection and the output order then need the patch.
 type execStartRequest struct {
 	control.ExecStartRequest
 	ProjectedPID int32 `json:"projected_pid,omitempty"`
+	// SequencedOutput asks for a sequence number on every write, so the agent
+	// can put stdout and stderr in one order (gvx patch 0002).
+	SequencedOutput bool `json:"sequenced_output,omitempty"`
 }
 
 func (r *gvxRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int32, error) {
@@ -164,7 +167,8 @@ func (r *gvxRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int32
 			User:    spec.User,
 			Stdin:   len(spec.Stdin) > 0,
 		},
-		ProjectedPID: spec.ProjectedPID,
+		ProjectedPID:    spec.ProjectedPID,
+		SequencedOutput: true,
 	}
 	stream, err := r.client.OpenStream(ctx, control.MethodExecStart, req)
 	if err != nil {
@@ -210,13 +214,13 @@ func (r *gvxRuntime) pump(stream *control.Stream, sink Sink) {
 		wg.Add(1)
 		go func(name string, id control.Channel) {
 			defer wg.Done()
-			buf := make([]byte, 32<<10)
-			rd := stream.ChannelReader(ctx, id)
+			out := newOutputStream(stream.ChannelReader(ctx, id))
 			for {
-				n, err := rd.Read(buf)
-				if n > 0 {
-					sink.Log(name, append([]byte(nil), buf[:n]...))
+				seq, data, err := out.next()
+				if err != nil && len(data) == 0 {
+					return
 				}
+				logRecord(sink, name, seq, data)
 				if err != nil {
 					return
 				}
