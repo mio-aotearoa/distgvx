@@ -61,6 +61,10 @@ per-process. On riscv64 the binary is complete, but a node must use
 `-runtime=host`, which gives no isolation. A 32-bit RISC-V machine cannot run
 the binary, because Go does not support the `linux/riscv32` target.
 
+The riscv64 build was run with `qemu-riscv64`: `version` and `-h` work, and the
+riscv64 coordinator served an amd64 node and a process on it. It was not run on
+RISC-V hardware.
+
 ## Run a local two-node cluster
 
 ```sh
@@ -74,9 +78,11 @@ The script starts a coordinator on `127.0.0.1:7777` and three containers: node
 container `default`. It needs no root. The backend defaults to `auto`: the
 node tries `kvm` (needs `/dev/kvm`) and then `systrap` (needs no device), and
 prints which one it uses. Force one with `DISTGVX_BACKEND=kvm` or `systrap`, or
-use `host` for no isolation. If the guest init dies with signal 11 at startup,
-the backend cannot run that image on the host: try `-backend=kvm` or a glibc
-image such as `-image debian:stable-slim`.
+use `host` for no isolation. Both backends run the musl image `alpine:3.20`; the
+`-backend=systrap` case needs patch 0003, which the Nix build ships. If the
+guest init still dies with signal 11 at startup, the backend cannot run that
+image on the host: try `-backend=kvm` or a glibc image such as
+`-image debian:stable-slim`.
 
 Or by hand:
 

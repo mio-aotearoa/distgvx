@@ -15,8 +15,9 @@ name order.
 The distgvx package is built against that patched source: the vendored gvx
 directory is replaced before the build, so `nix build .#distgvx` ships the
 patches. A plain `go build` in this repo uses the gvx module version, which
-ignores `projected_pid` and `sequenced_output`; the guest then keeps its own
-PIDs and `logs` can interleave the two streams.
+ignores `projected_pid`, `sequenced_output` and the interpreter load address;
+the guest then keeps its own PIDs, `logs` can interleave the two streams, and a
+musl dynamic guest dies under `systrap`.
 
 Rules for a patch:
 
@@ -115,11 +116,50 @@ a data path.
 reach the host writers from two separate stdio devices, so only the code that
 writes the channel can number a write.
 
+## 0003: load the ELF interpreter above address zero (`0003-interpreter-load-address.patch`)
+
+**Problem.** A musl dynamic binary, such as the `busybox` of `alpine:3.20`,
+died with signal 11 at startup, before its first system call, when the node ran
+`systrap`. A static binary, a glibc binary and the same image with `kvm` ran.
+The reason was the load address of the dynamic linker: the loader passed zero to
+`mm.MMap`, so the Sentry took the lowest free address, which is zero. The
+`/proc/self/maps` of a working guest shows `00000000-... /lib/ld-musl-...`.
+musl treats a zero link base as "not relocated", computes bogus relocation
+targets and jumps to zero. glibc tolerates a zero base, so only musl broke.
+
+**How.** The interpreter gets the same randomized load address as a PIE
+executable (`ac.PIELoadAddress`), which Linux does too: the kernel never maps
+the interpreter at address zero. `mm.MemoryManager.MmapLayout` exposes the
+layout that the loader needs.
+
+Files:
+
+* `pkg/sentry/loader/elf.go` — `interpreterLoadOffset`, `loadInterpreterELF`.
+* `pkg/sentry/mm/lifecycle.go` — `MemoryManager.MmapLayout`.
+
+**Acceptance (checked live).** `alpine:3.20` runs with `-backend=systrap`
+(`echo hi`, stderr, `ps`) and with `-backend=kvm`. A glibc dynamic binary and a
+static Go binary still run on both backends.
+
+**Limit.** Only the interpreter moves. Other Sentry-internal mappings that ask
+for address zero still take the lowest free address; the repair is in the
+loader because that is where Linux also fixes the address.
+
+**Why not in `distgvx`.** The address is chosen by the Sentry before the guest
+starts; no control-API call can change it.
+
+**Test.** `pkg/sentry/loader/elf_interp_test.go` checks that the offset is above
+zero and inside the mmap layout:
+
+```sh
+go test ./pkg/sentry/loader -run TestInterpreterLoadOffset
+```
+
 ## Planned
 
 These are the changes that the current design needs but does not have yet.
 
-### 0003: a read-only `/distgvx` in the sandbox
+### 0004: a read-only `/distgvx` in the sandbox
 
 **Problem.** The cluster view (node list, process table, shares) is only
 reachable from the CLI on the host.
@@ -134,7 +174,7 @@ at `/distgvx` and refresh the files from the agent. Rejected for now: after
 host lockdown the agent cannot write new files, and `fs.import` per refresh is
 too slow.
 
-### 0004: a shared, node-independent rootfs digest
+### 0005: a shared, node-independent rootfs digest
 
 **Problem.** Two nodes with different image digests can disagree about `/bin`,
 which breaks the "one filesystem" contract for everything outside the shares.

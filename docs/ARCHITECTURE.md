@@ -168,13 +168,13 @@ node for PID allocation, exactly the trade-off Sprite documented.
   break the Sentry
   (Go, narrow host syscall surface, seccomp) and then the Landlock rules of the
   locked-down host process.
-* A backend can fail on a host for reasons outside distgvx. One case is seen
-  with gvx systrap on a new kernel and CPU: a musl dynamic binary (the alpine
-  image) dies with signal 11 at the first instruction, while a static or glibc
-  binary runs. The same musl image runs with kvm, and a glibc image
-  (`debian:stable-slim`) runs with systrap. Upstream gvx shows the same fault
-  without the distgvx patches. The node log prints the signal and a hint; use
-  `-backend=kvm` or a glibc image.
+* A backend can fail on a host for reasons outside distgvx. A musl dynamic
+  binary (the alpine image) used to die with signal 11 under `systrap` because
+  gvx loaded the ELF interpreter at address 0. Patch 0003 gives the interpreter
+  its own load address, as Linux does, and `alpine:3.20` now runs on both
+  backends. If a guest init still dies with signal 11 at startup, the node log
+  prints the signal and a hint: use `-backend=kvm` or a glibc image
+  (`debian:stable-slim`) until the cause is known.
 * Shares are the intended escape hatch. A read-write share is a shared directory
   on the host: the guest can write it, and so can every other node's processes.
 * The cluster token is a shared secret over plain HTTP. Put the coordinator

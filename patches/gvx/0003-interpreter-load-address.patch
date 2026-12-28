@@ -1,0 +1,98 @@
+diff -ruN a/pkg/sentry/loader/elf.go b/pkg/sentry/loader/elf.go
+--- a/pkg/sentry/loader/elf.go	2026-12-28 20:21:16.394676007 +1100
++++ b/pkg/sentry/loader/elf.go	2026-12-28 20:21:16.396676002 +1100
+@@ -612,6 +612,16 @@
+ 	return le, ac, err
+ }
+ 
++// interpreterLoadOffset returns the load address hint for the ELF interpreter.
++//
++// The interpreter needs a load address above zero. When the loader passed zero,
++// mm.MMap used the lowest free address, which is zero. musl's dynamic linker
++// does not work then: it treats a zero link base as "not relocated" and crashes
++// before its first system call. Linux also never maps the interpreter at zero.
++func interpreterLoadOffset(ac *arch.Context64, l arch.MmapLayout) hostarch.Addr {
++	return ac.PIELoadAddress(l)
++}
++
+ // loadInterpreterELF loads f into mm.
+ //
+ // The interpreter must be for the same OS/Arch as the initial ELF.
+@@ -620,6 +630,7 @@
+ //
+ // Preconditions: f is an ELF file.
+ func loadInterpreterELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescription, initial loadedELF) (loadedELF, error) {
++	ac := arch.New(initial.arch)
+ 	info, err := parseHeader(ctx, fd)
+ 	if err != nil {
+ 		if linuxerr.Equals(linuxerr.ENOEXEC, err) {
+@@ -638,9 +649,7 @@
+ 		return loadedELF{}, linuxerr.ELIBBAD
+ 	}
+ 
+-	// The interpreter is not given a load offset, as its location does not
+-	// affect brk.
+-	return loadParsedELF(ctx, m, fd, info, 0)
++	return loadParsedELF(ctx, m, fd, info, interpreterLoadOffset(ac, m.MmapLayout()))
+ }
+ 
+ // loadELF loads args.File into the Task address space.
+diff -ruN a/pkg/sentry/loader/elf_interp_test.go b/pkg/sentry/loader/elf_interp_test.go
+--- a/pkg/sentry/loader/elf_interp_test.go	1970-01-01 10:00:00.000000000 +1000
++++ b/pkg/sentry/loader/elf_interp_test.go	2026-12-28 20:21:16.396676002 +1100
+@@ -0,0 +1,38 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package loader
++
++import (
++	"testing"
++
++	"z.gfire.dev/gvx/pkg/sentry/arch"
++)
++
++// TestInterpreterLoadOffset checks the load address of the ELF interpreter.
++//
++// A load offset of zero lets mm.MMap pick the lowest free address, which is
++// zero. musl's dynamic linker then fails with SIGSEGV, so the offset must not
++// be zero and must stay inside the mmap layout.
++func TestInterpreterLoadOffset(t *testing.T) {
++	_, m := newTestLoaderMM(t)
++	l := m.MmapLayout()
++	off := interpreterLoadOffset(arch.New(arch.Host), l)
++	if off == 0 {
++		t.Fatalf("interpreterLoadOffset = 0, want an address above zero")
++	}
++	if off < l.MinAddr || off >= l.MaxAddr {
++		t.Errorf("interpreterLoadOffset = %#x, want an address in [%#x, %#x)", off, l.MinAddr, l.MaxAddr)
++	}
++}
+diff -ruN a/pkg/sentry/mm/lifecycle.go b/pkg/sentry/mm/lifecycle.go
+--- a/pkg/sentry/mm/lifecycle.go	2026-12-28 20:21:16.395676004 +1100
++++ b/pkg/sentry/mm/lifecycle.go	2026-12-28 20:21:16.396676002 +1100
+@@ -61,6 +61,13 @@
+ 	return layout, nil
+ }
+ 
++// MmapLayout returns mm's memory layout.
++//
++// Preconditions: SetMmapLayout has run.
++func (mm *MemoryManager) MmapLayout() arch.MmapLayout {
++	return mm.layout
++}
++
+ // isolatePMAToVMALocked advances vseg to the vma containing pseg.Start(), and
+ // splits pseg at that vma's boundaries so that it lies entirely within it. It
+ // returns the updated iterators. If there is a remainder to the pma, it
