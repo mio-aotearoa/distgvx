@@ -44,8 +44,8 @@ go build -o distgvx ./cmd/distgvx
 ```
 
 The script starts a coordinator on `127.0.0.1:7777` and two nodes. It needs no
-root. On Linux it defaults to the `systrap` backend (no KVM, no root). If
-`systrap` is unavailable on the host, pass `DISTGVX_BACKEND=kvm` or `host`.
+root. The backend defaults to `auto`, so gvx picks one. If the sandbox does not
+start, pass `DISTGVX_BACKEND=kvm` (needs `/dev/kvm`) or `host` (no isolation).
 
 Or by hand:
 
@@ -62,6 +62,7 @@ distgvx run -- /bin/sh -c 'echo "cluster pid $DISTGVX_PID on $DISTGVX_NODE"'
 distgvx ps
 distgvx nodes
 distgvx cluster
+distgvx inspect "$DISTGVX_PID"   # one process, as JSON
 ```
 
 ## NixOS
@@ -140,5 +141,7 @@ Why NFSv4.2 for both kinds of share:
   process). A coordinator restart loses history; running processes keep running.
 * `distgvx node -runtime=host` runs processes directly on the host. It is for
   development on machines where gvx cannot run. It gives **no isolation**.
+* `distgvx run` sends stdout and stderr only. The guest process gets an empty
+  stdin, so interactive programs and pipes into a process do not work yet.
 * Not implemented yet: checkpoint/restore, live migration, a shared read-write
   rootfs overlay, multi-coordinator failover.

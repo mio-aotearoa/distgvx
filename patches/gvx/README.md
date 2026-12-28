@@ -20,6 +20,8 @@ Rules for a patch:
    large diff cannot be rebased.
 3. Add a test next to the changed code.
 4. State in the patch header why the change cannot live in `distgvx`.
+5. `git add` the patch file. Nix copies tracked files only, so a patch that is
+   not added to git is never seen by the build.
 
 ## Planned series
 

@@ -28,7 +28,7 @@ if [[ -z ${DISTGVX_BIN:-} ]]; then
 fi
 
 up() {
-  mkdir -p "$state"/{n1,n2,meta}
+  mkdir -p "$state"/{n1,n2}
   "$bin" serve -listen "127.0.0.1:$port" -token "$token" >"$state/coordinator.log" 2>&1 &
   echo $! >"$state/coordinator.pid"
   for _ in $(seq 1 50); do
@@ -47,8 +47,10 @@ up() {
   shares+=("$state/share:rw")
 
   for name in n1 n2; do
+    # Each sandbox needs its own hostfs metadata directory.
+    mkdir -p "$state/meta-$name"
     "$bin" node -coordinator "$coord" -token "$token" -name "$name" \
-      -backend "$backend" -state-dir "$state/$name" -meta-dir "$state/meta" \
+      -backend "$backend" -state-dir "$state/$name" -meta-dir "$state/meta-$name" \
       "${shares[@]}" >"$state/$name.log" 2>&1 &
     echo $! >"$state/$name.pid"
   done

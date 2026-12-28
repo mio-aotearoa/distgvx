@@ -116,9 +116,9 @@ The choice of NFSv4.2, and the rejected alternatives, are in
 
 | Failure | Behaviour |
 | --- | --- |
-| Node dies | Its processes are gone. The coordinator keeps them `running` until the heartbeat window passes, then no new placement. Cluster PIDs are not reused, so `ps` is unambiguous. |
+| Node dies | Its processes are gone. After the 20 s heartbeat window the coordinator stops placing on the node, fails its `running` and `pending` processes with an error, and drops jobs still queued for it. Cluster PIDs are not reused, so `ps` is unambiguous. |
 | Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. |
-| Node misses a job (queue full) | The process stays `pending`; the queue is bounded so one slow node cannot stall the coordinator. |
+| Node misses a job (queue full) | The queue is bounded so one slow node cannot stall the coordinator. The process is failed at once with `node queue is full`. |
 | Client disconnects | The process keeps running. `distgvx logs -f PID` reattaches from index 0. |
 | Sandbox exits | The agent keeps polling and reports failures; restart the node service. |
 
@@ -183,4 +183,5 @@ The NixOS module only does (1) and (2)'s mount layout; (3) is manual.
 Checkpoint/restore and live migration (gvx supports both, but our writable
 shares are NFS and open-file state must survive the move), shared rootfs
 overlay, coordinator HA, per-process resource limits (one memory/CPU limit per
-sandbox), and log persistence across coordinator restarts.
+sandbox), log persistence across coordinator restarts, and stdin: `distgvx run`
+passes stdout and stderr only, so a guest process starts with an empty stdin.

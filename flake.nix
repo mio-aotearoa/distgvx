@@ -28,14 +28,20 @@
       eachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
       # Every patches/gvx/*.patch, in file name order. Empty is valid.
+      # `builtins.path` copies the directory to the store, so the patch files
+      # are real build inputs. Without this the paths point at the flake source
+      # and the patch step cannot find them.
       gvxPatches =
         pkgs:
         let
           lib = pkgs.lib;
-          root = ./patches/gvx;
-          files = lib.filesystem.listFilesRecursive root;
+          dir = builtins.path {
+            path = ./patches/gvx;
+            name = "gvx-patches";
+          };
+          names = builtins.attrNames (builtins.readDir dir);
         in
-        builtins.filter (path: lib.hasSuffix ".patch" path) (map toString files);
+        map (name: dir + "/${name}") (builtins.filter (name: lib.hasSuffix ".patch" name) names);
     in
     {
       packages = eachSystem (pkgs: rec {

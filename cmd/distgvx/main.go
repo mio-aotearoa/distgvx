@@ -168,6 +168,13 @@ func cmdServe(args []string) int {
 		fmt.Println(token)
 	}
 	st := coord.New(token)
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			st.Reap()
+		}
+	}()
 	coordinator := "http://" + *listen
 	srv := &http.Server{Addr: *listen, Handler: coord.Handler(st, coordinator)}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

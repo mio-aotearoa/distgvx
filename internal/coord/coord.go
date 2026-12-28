@@ -14,7 +14,7 @@ import (
 const maxLogBytes = 1 << 20
 
 // healthyWindow is how long a node may go without a heartbeat before the
-// coordinator stops placing new processes on it.
+// coordinator stops placing new processes on it and fails its processes.
 const healthyWindow = 20 * time.Second
 
 // Store is the coordinator state: the node registry, the process table and the
@@ -179,15 +179,25 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 // node with the fewest running processes, round robin on ties.
 func (s *Store) pickLocked(want string) (string, error) {
 	if want != "" {
+		id := ""
 		if _, ok := s.nodes[want]; ok {
-			return want, nil
-		}
-		for id, st := range s.nodes {
-			if st.node.Name == want {
-				return id, nil
+			id = want
+		} else {
+			for nid, st := range s.nodes {
+				if st.node.Name == want {
+					id = nid
+					break
+				}
 			}
 		}
-		return "", fmt.Errorf("unknown node %q", want)
+		if id == "" {
+			return "", fmt.Errorf("unknown node %q", want)
+		}
+		st := s.nodes[id]
+		if time.Since(st.node.LastSeen) > healthyWindow {
+			return "", fmt.Errorf("node %q is down", st.node.Name)
+		}
+		return id, nil
 	}
 	var ids []string
 	for id, st := range s.nodes {
@@ -221,9 +231,57 @@ func (s *Store) enqueueLocked(st *nodeState, job api.Job) {
 	case st.jobs <- job:
 	default:
 		// A node that cannot keep up misses the job rather than blocking the
-		// whole coordinator. The process will stay pending and is marked failed
-		// by the watchdog.
+		// whole coordinator, so the process is failed here instead of waiting
+		// forever.
+		if job.Kind == api.JobExec {
+			if ps, ok := s.procs[job.PID]; ok && !ps.proc.Done() {
+				s.failLocked(ps, time.Now(), "node queue is full")
+			}
+		}
 	}
+}
+
+// Reap fails processes that can never finish: processes placed on a node that
+// went down, because the sandbox died with the node. It also drops jobs that
+// are still queued for a node that is down. It is safe to call it often.
+func (s *Store) Reap() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	down := make(map[string]bool)
+	for id, st := range s.nodes {
+		if now.Sub(st.node.LastSeen) > healthyWindow {
+			down[id] = true
+		}
+	}
+	for _, ps := range s.procs {
+		if ps.proc.Done() {
+			continue
+		}
+		switch {
+		case down[ps.proc.NodeID] && ps.proc.State == api.StatePending:
+			s.failLocked(ps, now, fmt.Sprintf("node %s went down before the process started", ps.proc.Node))
+		case down[ps.proc.NodeID]:
+			s.failLocked(ps, now, fmt.Sprintf("node %s went down; the sandbox died with it", ps.proc.Node))
+		}
+	}
+	for id := range down {
+		st := s.nodes[id]
+	drain:
+		for {
+			select {
+			case <-st.jobs:
+			default:
+				break drain
+			}
+		}
+	}
+}
+
+func (s *Store) failLocked(ps *procState, now time.Time, msg string) {
+	ps.proc.State = api.StateFailed
+	ps.proc.Error = msg
+	ps.proc.EndedAt = &now
 }
 
 // WaitJob blocks until a job is available for the node or ctx is done.

@@ -178,8 +178,9 @@ func (a *Agent) poll(ctx context.Context) error {
 }
 
 func (a *Agent) exec(job api.Job) {
+	// One slot per live process: blocks the poll loop until a process exits, so
+	// -max-procs caps what runs at once. postExit gives the slot back.
 	a.sem <- struct{}{}
-	defer func() { <-a.sem }()
 
 	a.total.Add(1)
 	a.running.Add(1)
@@ -219,6 +220,7 @@ func (a *Agent) postExit(pid int32, code int, sig int32, errText string) {
 		fmt.Fprintf(os.Stderr, "distgvx node: report exit of pid %d: %v\n", pid, err)
 	}
 	a.running.Add(-1)
+	<-a.sem
 }
 
 // logSink batches output and sends it to the coordinator.
