@@ -1,0 +1,373 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gfire-sigs/distgvx/internal/api"
+)
+
+// Config describes one node agent.
+type Config struct {
+	Coordinator string
+	Token       string
+	Name        string
+	Runtime     string // "gvx" or "host"
+	MaxProcs    int
+	Sandbox     SandboxConfig
+}
+
+// Agent registers with the coordinator and runs the jobs it receives.
+type Agent struct {
+	cfg     Config
+	rt      Runtime
+	http    *http.Client
+	nodeID  string
+	sem     chan struct{}
+	running atomic.Int64
+	total   atomic.Int64
+}
+
+// Run starts the node agent and blocks until ctx is canceled.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Name == "" {
+		host, _ := os.Hostname()
+		cfg.Name = host
+	}
+	if cfg.MaxProcs <= 0 {
+		cfg.MaxProcs = 64
+	}
+	if cfg.Runtime == "" {
+		cfg.Runtime = "gvx"
+	}
+	coordinator, err := url.Parse(cfg.Coordinator)
+	if err != nil {
+		return fmt.Errorf("coordinator url: %w", err)
+	}
+
+	// Resolve the coordinator before the sandbox lockdown. After lockdown the
+	// agent cannot read the resolver configuration, so every request reuses the
+	// resolved address.
+	addr, err := resolveAddr(ctx, coordinator)
+	if err != nil {
+		return fmt.Errorf("resolve coordinator: %w", err)
+	}
+	client := newHTTPClient(addr, coordinator)
+
+	a := &Agent{cfg: cfg, http: client, sem: make(chan struct{}, cfg.MaxProcs)}
+	switch cfg.Runtime {
+	case "host":
+		a.rt = NewHostRuntime()
+	case "gvx":
+		a.cfg.Sandbox.Name = cfg.Name
+		rt, err := NewGvxRuntime(ctx, cfg.Sandbox)
+		if err != nil {
+			return err
+		}
+		a.rt = rt
+	default:
+		return fmt.Errorf("unknown runtime %q (want gvx or host)", cfg.Runtime)
+	}
+	defer a.rt.Close()
+
+	if err := a.register(ctx); err != nil {
+		return err
+	}
+	sandboxID, backend := a.rt.Info()
+	fmt.Printf("distgvx node %s ready: backend=%s sandbox=%s coordinator=%s\n",
+		a.nodeID, backend, sandboxID, cfg.Coordinator)
+
+	go a.heartbeat(ctx, backend, sandboxID)
+	return a.poll(ctx)
+}
+
+func (a *Agent) register(ctx context.Context) error {
+	info := api.Node{
+		Name:    a.cfg.Name,
+		Backend: a.cfg.Runtime,
+		Image:   a.cfg.Sandbox.Image,
+		Shares:  a.cfg.Sandbox.Shares,
+	}
+	sandboxID, backend := a.rt.Info()
+	info.SandboxID = sandboxID
+	info.Backend = backend
+	var lastErr error
+	for attempt := 0; attempt < 60; attempt++ {
+		var out api.Node
+		err := a.do(ctx, http.MethodPost, "/v1/nodes", info, &out)
+		if err == nil {
+			a.nodeID = out.ID
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return fmt.Errorf("register with coordinator: %w", lastErr)
+}
+
+func (a *Agent) heartbeat(ctx context.Context, backend, sandboxID string) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			hb := api.Heartbeat{Running: int(a.running.Load()), Total: int(a.total.Load())}
+			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := a.do(callCtx, http.MethodPost, "/v1/nodes/"+a.nodeID+"/heartbeat", hb, nil)
+			cancel()
+			if err != nil && !errors.Is(err, errNoContent) && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "distgvx node: heartbeat: %v\n", err)
+			}
+		}
+	}
+}
+
+func (a *Agent) poll(ctx context.Context) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		var job api.Job
+		err := a.do(waitCtx, http.MethodGet, "/v1/jobs?node="+url.QueryEscape(a.nodeID)+"&wait=25s", nil, &job)
+		cancel()
+		if err != nil {
+			if errors.Is(err, errNoContent) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			fmt.Fprintf(os.Stderr, "distgvx node: poll: %v\n", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		if job.Kind == api.JobSignal {
+			if err := a.rt.Signal(job.GuestPID, job.Signal); err != nil {
+				fmt.Fprintf(os.Stderr, "distgvx node: signal pid %d: %v\n", job.PID, err)
+			}
+			continue
+		}
+		if len(job.Argv) == 0 {
+			continue
+		}
+		go a.exec(job)
+	}
+}
+
+func (a *Agent) exec(job api.Job) {
+	a.sem <- struct{}{}
+	defer func() { <-a.sem }()
+
+	a.total.Add(1)
+	a.running.Add(1)
+	sink := &logSink{a: a, pid: job.PID, done: make(chan struct{})}
+	go sink.loop()
+
+	env := append([]string(nil), job.Env...)
+	env = append(env,
+		fmt.Sprintf("DISTGVX_PID=%d", job.PID),
+		"DISTGVX_NODE="+a.cfg.Name,
+		"DISTGVX_COORDINATOR="+a.cfg.Coordinator,
+	)
+	if !hasEnvKey(env, "PATH") {
+		env = append(env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+	spec := ExecSpec{Argv: job.Argv, Env: env, Dir: job.Dir, User: job.User}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	guestPID, err := a.rt.Start(ctx, spec, sink)
+	if err != nil {
+		sink.Exit(127, 0, err.Error())
+		return
+	}
+	if err := a.do(context.Background(), http.MethodPost,
+		fmt.Sprintf("/v1/processes/%d/started", job.PID),
+		api.StartedReport{GuestPID: guestPID}, nil); err != nil && !errors.Is(err, errNoContent) {
+		fmt.Fprintf(os.Stderr, "distgvx node: report start of pid %d: %v\n", job.PID, err)
+	}
+}
+
+func (a *Agent) postExit(pid int32, code int, sig int32, errText string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := a.do(ctx, http.MethodPost, fmt.Sprintf("/v1/processes/%d/exit", pid),
+		api.ExitReport{ExitCode: code, Signal: sig, Error: errText}, nil)
+	if err != nil && !errors.Is(err, errNoContent) {
+		fmt.Fprintf(os.Stderr, "distgvx node: report exit of pid %d: %v\n", pid, err)
+	}
+	a.running.Add(-1)
+}
+
+// logSink batches output and sends it to the coordinator.
+type logSink struct {
+	a    *Agent
+	pid  int32
+	mu   sync.Mutex
+	buf  []api.LogRecord
+	once sync.Once
+	done chan struct{}
+}
+
+func (s *logSink) loop() {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-tick.C:
+			s.flush()
+		}
+	}
+}
+
+func (s *logSink) Log(stream string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.buf = append(s.buf, api.LogRecord{Stream: stream, Data: data})
+	n := len(s.buf)
+	s.mu.Unlock()
+	if n >= 64 {
+		s.flush()
+	}
+}
+
+func (s *logSink) flush() {
+	s.mu.Lock()
+	if len(s.buf) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	recs := s.buf
+	s.buf = nil
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.a.do(ctx, http.MethodPost, fmt.Sprintf("/v1/processes/%d/logs", s.pid), recs, nil); err != nil && !errors.Is(err, errNoContent) {
+		fmt.Fprintf(os.Stderr, "distgvx node: send logs of pid %d: %v\n", s.pid, err)
+	}
+}
+
+// Exit sends the remaining output and the terminal status, then stops the flush
+// loop. It is safe to call from the runtime goroutine.
+func (s *logSink) Exit(code int, sig int32, errText string) {
+	s.once.Do(func() {
+		s.flush()
+		close(s.done)
+		s.a.postExit(s.pid, code, sig, errText)
+	})
+}
+
+func hasEnvKey(env []string, key string) bool {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, key+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+var errNoContent = errors.New("no content")
+
+func (a *Agent) do(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(a.cfg.Coordinator, "/")+path, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if a.cfg.Token != "" {
+		req.Header.Set(api.TokenHeader, a.cfg.Token)
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	switch {
+	case resp.StatusCode == http.StatusNoContent:
+		return errNoContent
+	case resp.StatusCode >= 300:
+		var e api.Error
+		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+			return fmt.Errorf("%s: %s", resp.Status, e.Error)
+		}
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	if out != nil {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+// resolveAddr resolves the coordinator host once and returns ip:port.
+func resolveAddr(ctx context.Context, u *url.URL) (string, error) {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return net.JoinHostPort(host, port), nil
+	}
+	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no address for %s", host)
+	}
+	return net.JoinHostPort(addrs[0], port), nil
+}
+
+// newHTTPClient returns a client that always dials the pre-resolved address.
+func newHTTPClient(addr string, u *url.URL) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &http.Client{Transport: tr, Timeout: 0}
+}

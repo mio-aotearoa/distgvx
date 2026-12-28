@@ -1,0 +1,473 @@
+package coord
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/gfire-sigs/distgvx/internal/api"
+)
+
+// maxLogBytes bounds the ring buffer of one process.
+const maxLogBytes = 1 << 20
+
+// healthyWindow is how long a node may go without a heartbeat before the
+// coordinator stops placing new processes on it.
+const healthyWindow = 20 * time.Second
+
+// Store is the coordinator state: the node registry, the process table and the
+// log rings. One mutex guards all of it; the table is small and every operation
+// is short.
+type Store struct {
+	mu      sync.Mutex
+	token   string
+	started time.Time
+	nodes   map[string]*nodeState
+	procs   map[int32]*procState
+	nextPID int32
+	nextJob int64
+	picks   int
+}
+
+type nodeState struct {
+	node api.Node
+	jobs chan api.Job
+}
+
+type procState struct {
+	proc api.Process
+	logs *logBuf
+}
+
+// New creates an empty store. token guards every request.
+func New(token string) *Store {
+	return &Store{
+		token:   token,
+		started: time.Now(),
+		nodes:   make(map[string]*nodeState),
+		procs:   make(map[int32]*procState),
+		nextPID: 1000,
+	}
+}
+
+// Token returns the cluster token.
+func (s *Store) Token() string { return s.token }
+
+// Register adds or refreshes a node. The coordinator keeps the ID it issued
+// first, so a restarting agent keeps its name and its running count resets.
+func (s *Store) Register(n api.Node) api.Node {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n.Name == "" {
+		n.Name = n.ID
+	}
+	id := n.ID
+	if id == "" || s.nodes[id] == nil {
+		id = n.Name
+	}
+	if st, ok := s.nodes[id]; ok {
+		n.ID = id
+		n.StartedAt = st.node.StartedAt
+		n.LastSeen = time.Now()
+		n.Healthy = true
+		st.node = n
+		return n
+	}
+	n.ID = id
+	n.StartedAt = time.Now()
+	n.LastSeen = time.Now()
+	n.Healthy = true
+	s.nodes[id] = &nodeState{node: n, jobs: make(chan api.Job, 128)}
+	return n
+}
+
+// Heartbeat records live counters from a node.
+func (s *Store) Heartbeat(id string, hb api.Heartbeat) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.nodes[id]
+	if !ok {
+		return false
+	}
+	st.node.LastSeen = time.Now()
+	st.node.Running = hb.Running
+	st.node.Total = hb.Total
+	st.node.Healthy = true
+	return true
+}
+
+// Nodes returns a snapshot of the registry, healthy nodes first.
+func (s *Store) Nodes() []api.Node {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]api.Node, 0, len(s.nodes))
+	for _, st := range s.nodes {
+		n := st.node
+		n.Healthy = time.Since(n.LastSeen) <= healthyWindow
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Shares returns the union of the share lists that the nodes reported, with the
+// most restrictive mode for a path that two nodes disagree on.
+func (s *Store) Shares() []api.Share {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byPath := make(map[string]string)
+	for _, st := range s.nodes {
+		for _, sh := range st.node.Shares {
+			if old, ok := byPath[sh.Path]; ok && old == "ro" {
+				continue
+			}
+			byPath[sh.Path] = sh.Mode
+		}
+	}
+	out := make([]api.Share, 0, len(byPath))
+	for path, mode := range byPath {
+		out = append(out, api.Share{Path: path, Mode: mode})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+var errNoNode = fmt.Errorf("no healthy node")
+
+// Start allocates a cluster PID and places the process on a node. The node gets
+// the job through its long poll.
+func (s *Store) Start(req api.StartRequest) (api.Process, error) {
+	if len(req.Argv) == 0 {
+		return api.Process{}, fmt.Errorf("empty argv")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, err := s.pickLocked(req.Node)
+	if err != nil {
+		return api.Process{}, err
+	}
+	st := s.nodes[id]
+	s.nextPID++
+	p := api.Process{
+		PID:       s.nextPID,
+		Node:      st.node.Name,
+		NodeID:    id,
+		Argv:      append([]string(nil), req.Argv...),
+		Env:       append([]string(nil), req.Env...),
+		Dir:       req.Dir,
+		User:      req.User,
+		Comm:      req.Argv[0],
+		State:     api.StatePending,
+		StartedAt: time.Now(),
+	}
+	ps := &procState{proc: p, logs: newLogBuf(maxLogBytes)}
+	s.procs[p.PID] = ps
+	s.enqueueLocked(st, api.Job{
+		Kind: api.JobExec,
+		PID:  p.PID,
+		Argv: p.Argv,
+		Env:  p.Env,
+		Dir:  p.Dir,
+		User: p.User,
+	})
+	return p, nil
+}
+
+// pickLocked chooses a node: an explicit name or ID wins, otherwise the healthy
+// node with the fewest running processes, round robin on ties.
+func (s *Store) pickLocked(want string) (string, error) {
+	if want != "" {
+		if _, ok := s.nodes[want]; ok {
+			return want, nil
+		}
+		for id, st := range s.nodes {
+			if st.node.Name == want {
+				return id, nil
+			}
+		}
+		return "", fmt.Errorf("unknown node %q", want)
+	}
+	var ids []string
+	for id, st := range s.nodes {
+		if time.Since(st.node.LastSeen) <= healthyWindow {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return "", errNoNode
+	}
+	sort.Strings(ids)
+	sort.SliceStable(ids, func(i, j int) bool {
+		return s.nodes[ids[i]].node.Running < s.nodes[ids[j]].node.Running
+	})
+	best := s.nodes[ids[0]].node.Running
+	var ties []string
+	for _, id := range ids {
+		if s.nodes[id].node.Running == best {
+			ties = append(ties, id)
+		}
+	}
+	pick := ties[s.picks%len(ties)]
+	s.picks++
+	return pick, nil
+}
+
+func (s *Store) enqueueLocked(st *nodeState, job api.Job) {
+	s.nextJob++
+	job.ID = s.nextJob
+	select {
+	case st.jobs <- job:
+	default:
+		// A node that cannot keep up misses the job rather than blocking the
+		// whole coordinator. The process will stay pending and is marked failed
+		// by the watchdog.
+	}
+}
+
+// WaitJob blocks until a job is available for the node or ctx is done.
+func (s *Store) WaitJob(ctx context.Context, nodeID string) (api.Job, error) {
+	s.mu.Lock()
+	st, ok := s.nodes[nodeID]
+	s.mu.Unlock()
+	if !ok {
+		return api.Job{}, fmt.Errorf("unknown node %q", nodeID)
+	}
+	select {
+	case job := <-st.jobs:
+		return job, nil
+	case <-ctx.Done():
+		return api.Job{}, ctx.Err()
+	}
+}
+
+// Signal queues a POSIX signal for a running process.
+func (s *Store) Signal(pid int32, sig string) error {
+	if sig == "" {
+		sig = "SIGTERM"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ps, ok := s.procs[pid]
+	if !ok {
+		return fmt.Errorf("unknown pid %d", pid)
+	}
+	if ps.proc.Done() {
+		return fmt.Errorf("pid %d is not running", pid)
+	}
+	st, ok := s.nodes[ps.proc.NodeID]
+	if !ok {
+		return fmt.Errorf("pid %d has no live node", pid)
+	}
+	s.enqueueLocked(st, api.Job{
+		Kind:     api.JobSignal,
+		PID:      pid,
+		GuestPID: ps.proc.GuestPID,
+		Signal:   sig,
+	})
+	return nil
+}
+
+// Started records the guest PID of a process and moves it to running.
+func (s *Store) Started(pid, guestPID int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ps, ok := s.procs[pid]
+	if !ok {
+		return false
+	}
+	ps.proc.GuestPID = guestPID
+	ps.proc.State = api.StateRunning
+	return true
+}
+
+// Exit records the terminal state of a process.
+func (s *Store) Exit(pid int32, rep api.ExitReport) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ps, ok := s.procs[pid]
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if ps.proc.GuestPID == 0 {
+		ps.proc.GuestPID = rep.GuestPID
+	}
+	ps.proc.ExitCode = rep.ExitCode
+	ps.proc.Signal = rep.Signal
+	ps.proc.Error = rep.Error
+	ps.proc.EndedAt = &now
+	switch {
+	case rep.Error != "":
+		ps.proc.State = api.StateFailed
+	case rep.Signal != 0:
+		ps.proc.State = api.StateKilled
+	default:
+		ps.proc.State = api.StateExited
+	}
+	return true
+}
+
+// AppendLog adds output to the ring of a process.
+func (s *Store) AppendLog(pid int32, recs []api.LogRecord) {
+	s.mu.Lock()
+	ps, ok := s.procs[pid]
+	s.mu.Unlock()
+	if !ok || len(recs) == 0 {
+		return
+	}
+	ps.logs.add(recs)
+	s.mu.Lock()
+	if cur, ok := s.procs[pid]; ok {
+		cur.proc.LogBytes += int64(recordBytes(recs))
+	}
+	s.mu.Unlock()
+}
+
+// Logs returns buffered output from index from, optionally waiting for more.
+func (s *Store) Logs(ctx context.Context, pid int32, from int, wait bool) (api.LogPage, error) {
+	s.mu.Lock()
+	ps, ok := s.procs[pid]
+	s.mu.Unlock()
+	if !ok {
+		return api.LogPage{}, fmt.Errorf("unknown pid %d", pid)
+	}
+	if !wait {
+		recs, next := ps.logs.page(from)
+		return s.pageOf(ps, recs, from, next), nil
+	}
+	recs, next := ps.logs.wait(ctx, from)
+	return s.pageOf(ps, recs, from, next), nil
+}
+
+func (s *Store) pageOf(ps *procState, recs []api.LogRecord, from, next int) api.LogPage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := ps.proc
+	return api.LogPage{
+		Records:  recs,
+		From:     from,
+		Next:     next,
+		State:    p.State,
+		ExitCode: p.ExitCode,
+		Signal:   p.Signal,
+		Error:    p.Error,
+		Done:     p.Done(),
+	}
+}
+
+// Process returns one process by cluster PID.
+func (s *Store) Process(pid int32) (api.Process, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ps, ok := s.procs[pid]
+	if !ok {
+		return api.Process{}, false
+	}
+	return ps.proc, true
+}
+
+// Processes returns the process table sorted by cluster PID.
+func (s *Store) Processes() []api.Process {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]api.Process, 0, len(s.procs))
+	for _, ps := range s.procs {
+		out = append(out, ps.proc)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out
+}
+
+// Cluster returns the description that the CLI prints.
+func (s *Store) Cluster(coordinator string) api.ClusterInfo {
+	return api.ClusterInfo{
+		Coordinator: coordinator,
+		APIVersion:  api.APIVersion,
+		StartedAt:   s.started,
+		Nodes:       s.Nodes(),
+		Shares:      s.Shares(),
+	}
+}
+
+func recordBytes(recs []api.LogRecord) int {
+	n := 0
+	for _, r := range recs {
+		n += len(r.Data)
+	}
+	return n
+}
+
+// logBuf is a bounded ring of log records with a change notification.
+type logBuf struct {
+	mu     sync.Mutex
+	recs   []api.LogRecord
+	base   int
+	bytes  int
+	max    int
+	notify chan struct{}
+}
+
+func newLogBuf(max int) *logBuf { return &logBuf{max: max} }
+
+func (b *logBuf) add(recs []api.LogRecord) {
+	b.mu.Lock()
+	b.recs = append(b.recs, recs...)
+	for _, r := range recs {
+		b.bytes += len(r.Data)
+	}
+	for b.bytes > b.max && len(b.recs) > 1 {
+		b.bytes -= len(b.recs[0].Data)
+		b.recs = b.recs[1:]
+		b.base++
+	}
+	if b.notify != nil {
+		close(b.notify)
+		b.notify = nil
+	}
+	b.mu.Unlock()
+}
+
+func (b *logBuf) page(from int) ([]api.LogRecord, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if from < b.base {
+		from = b.base
+	}
+	if from > b.base+len(b.recs) {
+		from = b.base + len(b.recs)
+	}
+	off := from - b.base
+	return append([]api.LogRecord(nil), b.recs[off:]...), b.base + len(b.recs)
+}
+
+func (b *logBuf) wait(ctx context.Context, from int) ([]api.LogRecord, int) {
+	for {
+		b.mu.Lock()
+		if from < b.base {
+			from = b.base
+		}
+		if from < b.base+len(b.recs) {
+			off := from - b.base
+			recs := append([]api.LogRecord(nil), b.recs[off:]...)
+			next := b.base + len(b.recs)
+			b.mu.Unlock()
+			return recs, next
+		}
+		ch := b.notify
+		if ch == nil {
+			ch = make(chan struct{})
+			b.notify = ch
+		}
+		b.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			b.mu.Lock()
+			next := b.base + len(b.recs)
+			b.mu.Unlock()
+			return nil, next
+		}
+	}
+}

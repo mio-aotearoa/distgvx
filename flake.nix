@@ -1,0 +1,130 @@
+{
+  description = "distgvx: a distributed application kernel - process-level distribution with one filesystem view";
+
+  inputs = {
+    # Unstable channel tarball, as requested. Run `nix flake lock` to pin it.
+    nixpkgs.url = "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.zst";
+
+    # gvx (gVisor Everywhere) is the user-space kernel that runs the processes.
+    # It is not a flake, so it comes in as plain source. Local patches in
+    # ./patches/gvx are applied on top with `applyPatches`.
+    gvx = {
+      url = "github:gfire-sigs/gvx";
+      flake = false;
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      gvx,
+    }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      eachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      # Every patches/gvx/*.patch, in file name order. Empty is valid.
+      gvxPatches =
+        pkgs:
+        let
+          lib = pkgs.lib;
+          root = ./patches/gvx;
+          files = lib.filesystem.listFilesRecursive root;
+        in
+        builtins.filter (path: lib.hasSuffix ".patch" path) (map toString files);
+    in
+    {
+      packages = eachSystem (pkgs: rec {
+        distgvx = pkgs.buildGoModule {
+          pname = "distgvx";
+          version = "0.1.0";
+          src = self;
+          subPackages = [ "cmd/distgvx" ];
+          vendorHash = "sha256-Nx0Z501a7UIS7tOGH5WqwhRfITf7zDc/Eb6QtH31pPQ=";
+          ldflags = [
+            "-s"
+            "-w"
+          ];
+          meta = {
+            description = "Coordinator, node agent and CLI for process-level distribution";
+            mainProgram = "distgvx";
+            license = pkgs.lib.licenses.asl20;
+          };
+        };
+
+        default = distgvx;
+
+        # gvx source with the local patch series applied. Build it with
+        # buildGoModule and a real vendorHash when a patch series exists.
+        gvx-src = pkgs.applyPatches {
+          name = "gvx-patched-src";
+          src = gvx;
+          patches = gvxPatches pkgs;
+        };
+      });
+
+      devShells = eachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            go
+            gopls
+            gotools
+            go-tools
+            golangci-lint
+            nixfmt
+            git
+            jq
+            curl
+            socat
+            gdb
+          ];
+          shellHook = ''
+            echo "distgvx dev shell: go $(go version | cut -d' ' -f3)"
+            echo "  go build ./...           build all packages"
+            echo "  go run ./cmd/distgvx -h  run the CLI"
+            echo "  nix develop .#gvx        develop against the patched gvx tree"
+          '';
+        };
+
+        # Develop against the patched gvx source: `go mod edit -replace`.
+        gvx = pkgs.mkShell {
+          packages = with pkgs; [
+            go
+            gopls
+            gotools
+            git
+          ];
+          shellHook = ''
+            export DISTGVX_GVX_SRC=${self.packages.${pkgs.stdenv.hostPlatform.system}.gvx-src}
+            echo "patched gvx source: $DISTGVX_GVX_SRC"
+            echo "point this module at it with:"
+            echo "  go mod edit -replace z.gfire.dev/gvx=\$DISTGVX_GVX_SRC"
+          '';
+        };
+      });
+
+      formatter = eachSystem (pkgs: pkgs.nixfmt);
+
+      apps = eachSystem (pkgs: {
+        default = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx}/bin/distgvx";
+        };
+      });
+
+      overlays.default = final: prev: {
+        distgvx = self.packages.${final.stdenv.hostPlatform.system}.distgvx;
+      };
+
+      nixosModules.default = import ./nix/module.nix { distgvxFlake = self; };
+      nixosModules.distgvx = self.nixosModules.default;
+
+      checks = eachSystem (pkgs: {
+        package = self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx;
+      });
+    };
+}

@@ -1,0 +1,186 @@
+# Architecture
+
+`distgvx` is three things in one binary:
+
+```
+        distgvx run /bin/tool          distgvx ps / kill / logs
+                    |                             |
+                    +-------------+---------------+
+                                  |
+                        [ coordinator (serve) ]
+                     process table, PID allocator,
+                     placement, log rings, token auth
+                          |                   |
+                    long poll            long poll
+                          |                   |
+                    [ node agent n1 ]   [ node agent n2 ]
+                     one gvx sandbox     one gvx sandbox
+                     /nix ro, /home rw   /nix ro, /home rw
+                          |                   |
+                    exec /bin/tool      exec /bin/tool
+```
+
+## 1. What it is, and what it is not
+
+It is a control plane over user-space kernels. It is not a hypervisor: there is
+no virtual machine, no KVM device, no root, no kernel module and no daemon per
+sandbox. The isolation boundary is the gVisor Sentry (a Go Linux kernel) plus
+the host lockdown (seccomp and Landlock on Linux).
+
+It is not Kubernetes: the unit is a **process**, not a pod, and there is no
+declarative reconciliation. One `run` is one process, tracked until it exits.
+
+## 2. Process model
+
+* A node runs **one sandbox for its whole life**. The sandbox has a keepalive
+  PID 1 (`/bin/sh -c 'while :; do sleep 3600; done'`) and every distributed
+  process is an `exec.start` RPC into that live Sentry.
+* One sandbox per node means: one rootfs, one PID namespace (so `/proc` is
+  consistent across all local processes), one network namespace, one set of
+  shares. Sandbox startup (~1 s) is paid once per node, not once per process.
+* The coordinator places a process and allocates its cluster PID. The node
+  reports the guest PID, output and exit status back.
+* Placement is "fewest running processes, round robin on ties", with an explicit
+  `-node` override. The coordinator holds the whole table, as Sprite's
+  centralized idle-host database did; the survey notes that this scales to
+  hundreds of machines.
+
+## 3. Coordinator
+
+State, all in one mutex-guarded struct (`internal/coord`):
+
+| State | Bounds |
+| --- | --- |
+| nodes | node name or ID, backend, sandbox ID, image, shares, last heartbeat |
+| processes | argv, env, dir, user, node, guest PID, state, exit code or signal |
+| logs | 1 MiB ring per process, records tagged stdout, stderr or system |
+| jobs | one buffered channel per node (128), plus one long poll |
+
+Rules:
+
+* A PID is allocated once, by the coordinator, and never reused. It is the
+  cluster's home node identity for that process, in the Sprite sense.
+* A node older than 20 s without a heartbeat is not a placement candidate.
+* A signal is a job: the coordinator queues it for the node that owns the
+  process, and the node delivers it with `proc.signal` (guest PID) — the host
+  never signals a guest.
+* Every request except `/healthz` needs `X-Distgvx-Token`.
+
+## 4. Node agent
+
+Order matters, because gvx applies an irreversible host lockdown inside
+`gvx.New`:
+
+1. Resolve the coordinator address once, and build an HTTP client that always
+   dials that resolved address. After lockdown the agent cannot read the
+   resolver configuration, so a late DNS lookup would fail.
+2. Check that every share exists and is writable if it is `rw`.
+3. Create the state directory, the layer cache directory and the control
+   listener (loopback TCP, with a token file).
+4. Read the control token into memory.
+5. `gvx.New` (locks down the process, opens mounts and image layers).
+6. `ServeControl` and `Run` in goroutines, then dial the loopback control
+   endpoint with the token from memory.
+7. Register, heartbeat every 5 s, long poll for jobs, run each job with a
+   concurrency limit (`-max-procs`).
+
+After step 5 the agent opens no files. Logs are batched in memory and sent over
+HTTP; nothing is written to the node's disk.
+
+## 5. Unified filesystem contract
+
+The contract is the **path**, not the bytes:
+
+* Every node mounts the shared filesystems at the same absolute paths.
+* Every sandbox binds those host paths at the same absolute paths, unchanged.
+* `/nix` is read-only everywhere. `/home` and `/workspace` are read-write.
+* A path that is not a share is **node-local** and is not part of the contract.
+  Do not put shared state in `/tmp` or `/var/tmp`.
+
+Read-write binds need a writable metadata directory for gvx hostfs
+(`.gvx_meta`, `.gvx_meta.lock`). The agent passes `-meta-dir`; the NixOS module
+creates it. A read-write share whose parent is not writable by the agent user is
+refused, because hostfs would fail at mount time.
+
+The choice of NFSv4.2, and the rejected alternatives, are in
+`docs/RESEARCH.md` Section 7. Consistency rules we rely on:
+
+* `/nix`: no coherence needed. Store paths are immutable and content-addressed,
+  and the export is read-only. That is why `/nix` is the easy half of the
+  problem, and why Nix makes the SSI filesystem story much simpler than Sprite's
+  shared writable files.
+* Writable shares: NFS close-to-open. Concurrent writers to the same file get
+  server-serialised writes, not POSIX locks across nodes.
+
+## 6. Failure model
+
+| Failure | Behaviour |
+| --- | --- |
+| Node dies | Its processes are gone. The coordinator keeps them `running` until the heartbeat window passes, then no new placement. Cluster PIDs are not reused, so `ps` is unambiguous. |
+| Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. |
+| Node misses a job (queue full) | The process stays `pending`; the queue is bounded so one slow node cannot stall the coordinator. |
+| Client disconnects | The process keeps running. `distgvx logs -f PID` reattaches from index 0. |
+| Sandbox exits | The agent keeps polling and reports failures; restart the node service. |
+
+Residual dependency on the coordinator is deliberate and visible: it is the home
+node for PID allocation, exactly the trade-off Sprite documented.
+
+## 7. Security model
+
+* Default backend on Linux is `systrap` (gvx): no `/dev/kvm`, no root, no
+  hypervisor. `kvm` is available when present and faster. Rendering the
+  isolation claim precisely: a compromised guest must first break the Sentry
+  (Go, narrow host syscall surface, seccomp) and then the Landlock rules of the
+  locked-down host process.
+* Shares are the intended escape hatch. A read-write share is a shared directory
+  on the host: the guest can write it, and so can every other node's processes.
+* The cluster token is a shared secret over plain HTTP. Put the coordinator
+  behind WireGuard or TLS if the network is not trusted; the API does not
+  terminate TLS itself.
+* `-runtime=host` is not isolated at all. It exists for development and prints
+  a warning in `distgvx nodes` only through the backend column.
+
+## 8. PID projection (the known gap)
+
+Today:
+
+* `distgvx ps` shows `GPID` (cluster) and `NODE-PID` (guest).
+* Inside the guest, `getpid()` returns the Sentry PID; `$DISTGVX_PID` carries the
+  cluster PID.
+
+Why: the PID namespace belongs to the Sentry, and one Sentry is per node. A
+cluster-wide `getpid()` needs the Sentry to translate IDs, which is a kernel
+change. MOSIX and Kerrighed got this because they were the kernel; gVisor lets
+us own the syscall table instead, which is cheaper than a kernel module.
+
+The plan, with exact files and acceptance criteria, is
+`patches/gvx/README.md` 0001: a projected PID (`int32`, sparse range from 1000),
+used by `getpid`, `getppid`, `getsid`, `getpgid`, `kill`, `wait4`, and by `/proc`
+directory names, set at spawn through a new `exec.start` field.
+
+Until then, Sprite-style PID transparency is available at the control plane only.
+This is stated as a limit in the README, not hidden.
+
+## 9. Writable `/nix` (builders)
+
+`/nix` is mounted read-only inside every sandbox by design. A node that must run
+`nix build` needs one of:
+
+1. **Remote store.** `nix --store ssh-ng://head` (or `--store local?root=...`),
+   so the daemon on the head node owns writer state. Has no effect on `/nix`
+   being read-only in the sandbox.
+2. **Overlay on the node, not in the sandbox.** Mount `/nix` read-only over
+   NFS and add a local writable upper layer on the node host; bind `/nix` from
+   the overlay. The NFS export keeps serving the shared lower layer.
+3. **A writable store share.** Export a second path (`/nix-local`) read-write
+   per node and set `NIX_STORE_DIR`. This breaks the "one `/nix`" contract, so
+   the coordinator reports it per node and placing a build there needs `-node`.
+
+The NixOS module only does (1) and (2)'s mount layout; (3) is manual.
+
+## 10. Not implemented
+
+Checkpoint/restore and live migration (gvx supports both, but our writable
+shares are NFS and open-file state must survive the move), shared rootfs
+overlay, coordinator HA, per-process resource limits (one memory/CPU limit per
+sandbox), and log persistence across coordinator restarts.

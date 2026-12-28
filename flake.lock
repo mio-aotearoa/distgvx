@@ -1,0 +1,41 @@
+{
+  "nodes": {
+    "gvx": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798341349,
+        "narHash": "sha256-DgPvYRx7D98Jt8CjDIjwV5BOTY1OGVg9z2zlmxM2CGY=",
+        "owner": "gfire-sigs",
+        "repo": "gvx",
+        "rev": "1e186b77fe9e4375ffefc3c534677858f70864b8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "gfire-sigs",
+        "repo": "gvx",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798263493,
+        "narHash": "sha256-9Dq2kXFTMP0NRAIMPKDtOyJBb7jVfp2XY1SnJJqWc7g=",
+        "rev": "dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1152040.dc6ea0273c33/nixexprs.tar.zst"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.zst"
+      }
+    },
+    "root": {
+      "inputs": {
+        "gvx": "gvx",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

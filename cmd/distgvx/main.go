@@ -1,0 +1,596 @@
+// Command distgvx is the coordinator, the node agent and the CLI in one binary.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/gfire-sigs/distgvx/internal/agent"
+	"github.com/gfire-sigs/distgvx/internal/api"
+	"github.com/gfire-sigs/distgvx/internal/client"
+	"github.com/gfire-sigs/distgvx/internal/coord"
+	"net/http"
+)
+
+const version = "0.1.0"
+
+// globals are the flags shared by every subcommand.
+type globals struct {
+	coordinator string
+	token       string
+	tokenFile   string
+}
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		usage()
+		return 2
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "serve":
+		return cmdServe(rest)
+	case "node":
+		return cmdNode(rest)
+	case "run":
+		return cmdRun(rest)
+	case "ps":
+		return cmdPs(rest)
+	case "kill":
+		return cmdKill(rest)
+	case "logs":
+		return cmdLogs(rest)
+	case "nodes":
+		return cmdNodes(rest)
+	case "cluster":
+		return cmdCluster(rest)
+	case "inspect":
+		return cmdInspect(rest)
+	case "version":
+		fmt.Println("distgvx", version)
+		return 0
+	case "help", "-h", "--help":
+		usage()
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "distgvx: unknown command %q\n", cmd)
+		usage()
+		return 2
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `distgvx - process-level distribution with one filesystem view
+
+  serve      run the coordinator (process table, PID allocation, placement)
+  node       run a node agent (one gvx sandbox per node)
+  run        start a process in the cluster and stream its output
+  ps         list the cluster process table
+  kill       send a signal to a cluster PID
+  logs       print or follow the output of a cluster PID
+  nodes      list nodes
+  cluster    show the shared filesystem paths
+  inspect    print one process as JSON
+
+Common flags: -coordinator URL, -token TOKEN, -token-file FILE
+`)
+}
+
+func (g *globals) add(fs *flag.FlagSet) {
+	fs.StringVar(&g.coordinator, "coordinator", envOr("DISTGVX_COORDINATOR", "http://127.0.0.1:7777"), "coordinator URL")
+	fs.StringVar(&g.token, "token", os.Getenv("DISTGVX_TOKEN"), "cluster token")
+	fs.StringVar(&g.tokenFile, "token-file", "", "file with the cluster token")
+}
+
+func (g *globals) client() (*client.Client, error) {
+	token := g.token
+	if g.tokenFile != "" {
+		raw, err := os.ReadFile(g.tokenFile)
+		if err != nil {
+			return nil, err
+		}
+		token = strings.TrimSpace(string(raw))
+	}
+	return client.New(g.coordinator, token), nil
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func readTokenFlag(token, tokenFile string) (string, error) {
+	if tokenFile != "" {
+		raw, err := os.ReadFile(tokenFile)
+		if err != nil {
+			// A deployment may pass the token through the environment instead of
+			// a file; only fail when neither is available.
+			if token != "" {
+				return token, nil
+			}
+			return "", err
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return token, nil
+}
+
+// serve runs the coordinator.
+func cmdServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	var g globals
+	listen := fs.String("listen", "127.0.0.1:7777", "listen address")
+	tokenFileOut := fs.String("token-file-out", "", "write a freshly generated token to this file")
+	printToken := fs.Bool("print-token", false, "print the token on start")
+	fs.StringVar(&g.token, "token", os.Getenv("DISTGVX_TOKEN"), "cluster token (empty: generate one)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	token := g.token
+	if token == "" {
+		if raw := os.Getenv("DISTGVX_TOKEN"); raw != "" {
+			token = raw
+		} else {
+			buf := make([]byte, 24)
+			if _, err := rand.Read(buf); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			token = hex.EncodeToString(buf)
+		}
+	}
+	if *tokenFileOut != "" {
+		if err := os.WriteFile(*tokenFileOut, []byte(token+"\n"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	if *printToken {
+		fmt.Println(token)
+	}
+	st := coord.New(token)
+	coordinator := "http://" + *listen
+	srv := &http.Server{Addr: *listen, Handler: coord.Handler(st, coordinator)}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	fmt.Fprintf(os.Stderr, "distgvx coordinator listening on %s\n", *listen)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// node runs the node agent.
+func cmdNode(args []string) int {
+	fs := flag.NewFlagSet("node", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	name := fs.String("name", "", "node name (default: hostname)")
+	runtimeName := fs.String("runtime", "gvx", "process runtime: gvx (sandbox) or host (no isolation, dev only)")
+	backend := fs.String("backend", "auto", "gvx backend: auto, kvm, systrap, hvf, whpx")
+	image := fs.String("image", "alpine:3.20", "OCI image for the node sandbox")
+	workdir := fs.String("workdir", "", "default working directory inside the sandbox")
+	stateDir := fs.String("state-dir", "/var/tmp/distgvx", "local state directory (control token, layer cache)")
+	maxProcs := fs.Int("max-procs", 64, "maximum processes running at once on this node")
+	defaultShares := fs.Bool("default-shares", true, "share existing /nix (ro), /home (rw) and /workspace (rw)")
+	metaDir := fs.String("meta-dir", "", "writable host directory for gvx hostfs metadata of read-write shares")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var shares []api.Share
+	if *defaultShares {
+		if fi, err := os.Stat("/nix"); err == nil && fi.IsDir() {
+			shares = append(shares, api.Share{Path: "/nix", Mode: "ro"})
+		}
+		for _, path := range []string{"/home", "/workspace"} {
+			if writableDir(path) {
+				shares = append(shares, api.Share{Path: path, Mode: "rw"})
+			}
+		}
+	}
+	for _, spec := range fs.Args() {
+		sh, err := parseShare(spec)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
+			return 2
+		}
+		shares = append(shares, sh)
+	}
+	token, err := readTokenFlag(g.token, g.tokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	cfg := agent.Config{
+		Coordinator: g.coordinator,
+		Token:       token,
+		Name:        *name,
+		Runtime:     *runtimeName,
+		MaxProcs:    *maxProcs,
+		Sandbox: agent.SandboxConfig{
+			Image:    *image,
+			Backend:  *backend,
+			Shares:   shares,
+			WorkDir:  *workdir,
+			StateDir: *stateDir,
+			MetaDir:  *metaDir,
+		},
+	}
+	if err := agent.Run(ctx, cfg); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// writableDir reports whether the agent user can create files in dir. A
+// read-write bind mount needs that for the gvx hostfs metadata lock.
+func writableDir(dir string) bool {
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".distgvx-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func parseShare(spec string) (api.Share, error) {
+	parts := strings.SplitN(spec, ":", 2)
+	mode := "rw"
+	path := parts[0]
+	if len(parts) == 2 {
+		mode = parts[1]
+	}
+	if mode != "ro" && mode != "rw" {
+		return api.Share{}, fmt.Errorf("share %q: mode must be ro or rw", spec)
+	}
+	if !strings.HasPrefix(path, "/") {
+		return api.Share{}, fmt.Errorf("share %q: path must be absolute", spec)
+	}
+	return api.Share{Path: filepath.Clean(path), Mode: mode}, nil
+}
+
+type repeated []string
+
+func (r *repeated) String() string     { return strings.Join(*r, ",") }
+func (r *repeated) Set(v string) error { *r = append(*r, v); return nil }
+
+// run starts a process and follows its output.
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	node := fs.String("node", "", "place on this node")
+	dir := fs.String("dir", "", "working directory in the guest")
+	user := fs.String("user", "", "guest user")
+	detach := fs.Bool("detach", false, "print the cluster PID and return")
+	var envv repeated
+	fs.Var(&envv, "env", "KEY=VALUE (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	argv := fs.Args()
+	if len(argv) > 0 && argv[0] == "--" {
+		argv = argv[1:]
+	}
+	if len(argv) == 0 {
+		fmt.Fprintln(os.Stderr, "distgvx run: need a command, for example: distgvx run -- /bin/echo hello")
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx run:", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	p, err := c.Start(ctx, api.StartRequest{
+		Argv: argv,
+		Env:  envv,
+		Dir:  *dir,
+		User: *user,
+		Node: *node,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx run:", err)
+		return 1
+	}
+	if *detach {
+		fmt.Printf("%d\n", p.PID)
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "distgvx: pid %d on %s\n", p.PID, p.Node)
+
+	from := 0
+	for {
+		page, err := c.Logs(ctx, p.PID, from, true)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return 130
+			}
+			fmt.Fprintln(os.Stderr, "distgvx run:", err)
+			return 1
+		}
+		printRecords(page.Records)
+		from = page.Next
+		if page.Done {
+			if page.Error != "" {
+				fmt.Fprintln(os.Stderr, "distgvx run:", page.Error)
+				return 1
+			}
+			if page.Signal != 0 {
+				return 128 + int(page.Signal)
+			}
+			return page.ExitCode
+		}
+		select {
+		case <-ctx.Done():
+			// Send the signal to the guest, then keep reading until the exit
+			// report arrives so that output is not lost.
+			_ = c.Signal(context.Background(), p.PID, "SIGINT")
+			ctx = context.Background()
+		default:
+		}
+	}
+}
+
+func printRecords(recs []api.LogRecord) {
+	for _, r := range recs {
+		switch r.Stream {
+		case api.StreamStderr:
+			os.Stderr.Write(r.Data)
+		default:
+			os.Stdout.Write(r.Data)
+		}
+	}
+}
+
+func cmdPs(args []string) int {
+	fs := flag.NewFlagSet("ps", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	jsonOut := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx ps:", err)
+		return 1
+	}
+	procs, err := c.Processes(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx ps:", err)
+		return 1
+	}
+	if *jsonOut {
+		raw, _ := json.MarshalIndent(procs, "", "  ")
+		fmt.Println(string(raw))
+		return 0
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "GPID\tNODE\tNODE-PID\tSTATE\tEXIT\tELAPSED\tCOMMAND")
+	for _, p := range procs {
+		elapsed := time.Since(p.StartedAt)
+		if p.EndedAt != nil {
+			elapsed = p.EndedAt.Sub(p.StartedAt)
+		}
+		fmt.Fprintf(w, "%d\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			p.PID, p.Node, p.GuestPID, p.State, exitText(p), elapsed.Truncate(time.Millisecond), strings.Join(p.Argv, " "))
+	}
+	w.Flush()
+	return 0
+}
+
+func exitText(p api.Process) string {
+	switch {
+	case p.Error != "":
+		return "error"
+	case p.Signal != 0:
+		return fmt.Sprintf("signal %d", p.Signal)
+	case p.State == api.StateExited || p.State == api.StateFailed:
+		return strconv.Itoa(p.ExitCode)
+	}
+	return "-"
+}
+
+func cmdKill(args []string) int {
+	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	sig := fs.String("signal", "SIGTERM", "signal name or number")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "distgvx kill: need at least one cluster PID")
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx kill:", err)
+		return 1
+	}
+	code := 0
+	for _, raw := range fs.Args() {
+		pid, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "distgvx kill: bad pid %q\n", raw)
+			code = 1
+			continue
+		}
+		if err := c.Signal(context.Background(), int32(pid), *sig); err != nil {
+			fmt.Fprintf(os.Stderr, "distgvx kill: pid %d: %v\n", pid, err)
+			code = 1
+		}
+	}
+	return code
+}
+
+func cmdLogs(args []string) int {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	follow := fs.Bool("f", false, "follow until the process ends")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "distgvx logs: need one cluster PID")
+		return 2
+	}
+	pid, err := strconv.ParseInt(fs.Arg(0), 10, 32)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx logs: bad pid %q\n", fs.Arg(0))
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx logs:", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	from := 0
+	for {
+		page, err := c.Logs(ctx, int32(pid), from, *follow)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return 0
+			}
+			fmt.Fprintln(os.Stderr, "distgvx logs:", err)
+			return 1
+		}
+		printRecords(page.Records)
+		from = page.Next
+		if !*follow || page.Done {
+			return 0
+		}
+	}
+}
+
+func cmdNodes(args []string) int {
+	fs := flag.NewFlagSet("nodes", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx nodes:", err)
+		return 1
+	}
+	info, err := c.Cluster(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx nodes:", err)
+		return 1
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tHEALTH\tBACKEND\tRUNNING\tTOTAL\tSANDBOX\tIMAGE")
+	for _, n := range info.Nodes {
+		health := "down"
+		if n.Healthy {
+			health = "up"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n", n.Name, health, n.Backend, n.Running, n.Total, n.SandboxID, n.Image)
+	}
+	w.Flush()
+	return 0
+}
+
+func cmdCluster(args []string) int {
+	fs := flag.NewFlagSet("cluster", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx cluster:", err)
+		return 1
+	}
+	info, err := c.Cluster(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx cluster:", err)
+		return 1
+	}
+	fmt.Printf("coordinator  %s\n", info.Coordinator)
+	fmt.Printf("api version  %d\n", info.APIVersion)
+	fmt.Printf("up since     %s\n", info.StartedAt.Format(time.RFC3339))
+	fmt.Printf("nodes        %d\n", len(info.Nodes))
+	fmt.Println("shared paths (identical on every node and inside every sandbox):")
+	for _, sh := range info.Shares {
+		fmt.Printf("  %-16s %s\n", sh.Path, sh.Mode)
+	}
+	return 0
+}
+
+func cmdInspect(args []string) int {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	var g globals
+	g.add(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "distgvx inspect: need one cluster PID")
+		return 2
+	}
+	pid, err := strconv.ParseInt(fs.Arg(0), 10, 32)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx inspect: bad pid %q\n", fs.Arg(0))
+		return 2
+	}
+	c, err := g.client()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx inspect:", err)
+		return 1
+	}
+	p, err := c.Process(context.Background(), int32(pid))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx inspect:", err)
+		return 1
+	}
+	raw, _ := json.MarshalIndent(p, "", "  ")
+	fmt.Println(string(raw))
+	return 0
+}
