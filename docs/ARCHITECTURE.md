@@ -13,11 +13,13 @@
                           |                   |
                     long poll            long poll
                           |                   |
-                    [ node agent n1 ]   [ node agent n2 ]
+                    [ n1/default ]      [ n2/default ]
                      one gvx sandbox     one gvx sandbox
                      /nix ro, /home rw   /nix ro, /home rw
                           |                   |
                     exec /bin/tool      exec /bin/tool
+
+             [ n1/extra ]  another container on machine n1
 ```
 
 ## 1. What it is, and what it is not
@@ -32,18 +34,25 @@ declarative reconciliation. One `run` is one process, tracked until it exits.
 
 ## 2. Process model
 
-* A node runs **one sandbox for its whole life**. The sandbox has a keepalive
-  PID 1 (`/bin/sh -c 'while :; do sleep 3600; done'`) and every distributed
-  process is an `exec.start` RPC into that live Sentry.
-* One sandbox per node means: one rootfs, one PID namespace (so `/proc` is
-  consistent across all local processes), one network namespace, one set of
-  shares. Sandbox startup (~1 s) is paid once per node, not once per process.
+* A node agent is one **container**: one sandbox for its whole life. The sandbox
+  has a keepalive PID 1 (`/bin/sh -c 'while :; do sleep 3600; done'`) and every
+  distributed process is an `exec.start` RPC into that live Sentry.
+* A machine can run several containers. Each container has its own image,
+  rootfs, PID namespace, network namespace and `-max-procs`; all of them bind
+  the same shared paths. So containers are somewhat separated, and the
+  filesystem view is still one.
+* Sandbox startup (~1 s) is paid once per container, not once per process. gvx
+  applies the host lockdown inside the process, so one process cannot host two
+  sandboxes: one agent process per container is the safe unit.
+* The registry key of a container is `node/container`, for example
+  `n1/extra`. `ps` and `nodes` show both fields; `run -node n1/extra` targets
+  one container and `run -node n1` targets any container of machine n1.
 * The coordinator places a process and allocates its cluster PID. The node
   reports the guest PID, output and exit status back.
-* Placement is "fewest running processes, round robin on ties", with an explicit
-  `-node` override. The coordinator holds the whole table, as Sprite's
-  centralized idle-host database did; the survey notes that this scales to
-  hundreds of machines.
+* Placement is "fewest running processes, round robin on ties", over all
+  healthy containers, with `-node` and `-container` overrides. The coordinator
+  holds the whole table, as Sprite's centralized idle-host database did; the
+  survey notes that this scales to hundreds of machines.
 
 ## 3. Coordinator
 
@@ -51,8 +60,8 @@ State, all in one mutex-guarded struct (`internal/coord`):
 
 | State | Bounds |
 | --- | --- |
-| nodes | node name or ID, backend, sandbox ID, image, shares, last heartbeat |
-| processes | argv, env, dir, user, node, guest PID, state, exit code or signal |
+| nodes | one entry per container: `name/container` key, backend, sandbox ID, image, shares, last heartbeat |
+| processes | argv, env, dir, user, node, container, guest PID, state, exit code or signal |
 | logs | 1 MiB ring per process, records tagged stdout, stderr or system |
 | jobs | one buffered channel per node (128), plus one long poll |
 
@@ -60,7 +69,7 @@ Rules:
 
 * A PID is allocated once, by the coordinator, and never reused. It is the
   cluster's home node identity for that process, in the Sprite sense.
-* A node older than 20 s without a heartbeat is not a placement candidate.
+* A container older than 20 s without a heartbeat is not a placement candidate.
 * A signal is a job: the coordinator queues it for the node that owns the
   process, and the node delivers it with `proc.signal` (guest PID) — the host
   never signals a guest.
@@ -80,7 +89,8 @@ Order matters, because gvx applies an irreversible host lockdown inside
 4. Read the control token into memory.
 5. `gvx.New` (locks down the process, opens mounts and image layers).
 6. `ServeControl` and `Run` in goroutines, then dial the loopback control
-   endpoint with the token from memory.
+   endpoint with the token from memory. Each agent process makes exactly one
+   sandbox, because the lockdown is process-wide and irreversible.
 7. Register, heartbeat every 5 s, long poll for jobs, run each job with a
    concurrency limit (`-max-procs`).
 
@@ -120,7 +130,7 @@ The choice of NFSv4.2, and the rejected alternatives, are in
 | Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. |
 | Node misses a job (queue full) | The queue is bounded so one slow node cannot stall the coordinator. The process is failed at once with `node queue is full`. |
 | Client disconnects | The process keeps running. `distgvx logs -f PID` reattaches from index 0. |
-| Sandbox exits | The agent keeps polling and reports failures; restart the node service. |
+| Container (agent) exits | Its processes are gone. The coordinator fails them after the heartbeat window. Start the agent again with the same `-name` and `-container`. |
 
 Residual dependency on the coordinator is deliberate and visible: it is the home
 node for PID allocation, exactly the trade-off Sprite documented.
@@ -178,7 +188,26 @@ This is stated as a limit in the README, not hidden.
 
 The NixOS module only does (1) and (2)'s mount layout; (3) is manual.
 
-## 10. Not implemented
+## 10. Architectures
+
+`internal/agent/runtime_gvx.go` is built only for Linux amd64 and arm64, the two
+hosts where gvx has a guest backend (systrap, kvm, or a hypervisor). On every
+other architecture `runtime_nogvx.go` returns an error that tells the operator
+to use `-runtime=host`. The coordinator, the CLI, the API and the host runtime
+are portable Go and build for any Linux target that Go supports.
+
+| Target | Status |
+| --- | --- |
+| linux/amd64 | full, gvx sandbox |
+| linux/arm64 | full, gvx sandbox |
+| linux/riscv64 | binary builds (cross package); host runtime only |
+| linux/riscv32 | no Go port, so no binary |
+
+The flake ships `packages.<system>.distgvx-riscv64` as a cross build. A
+sandbox for RISC-V guests would need a gvx backend for RISC-V machine code,
+which does not exist. That is a gvx change, not a distgvx change.
+
+## 11. Not implemented
 
 Checkpoint/restore and live migration (gvx supports both, but our writable
 shares are NFS and open-file state must survive the move), shared rootfs

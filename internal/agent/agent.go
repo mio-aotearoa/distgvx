@@ -19,11 +19,14 @@ import (
 	"github.com/gfire-sigs/distgvx/internal/api"
 )
 
-// Config describes one node agent.
+// Config describes one node agent. One agent is one container: one gvx
+// sandbox with its own image, rootfs, PID namespace and network namespace.
+// Several agents, with different Container names, may share one machine.
 type Config struct {
 	Coordinator string
 	Token       string
 	Name        string
+	Container   string
 	Runtime     string // "gvx" or "host"
 	MaxProcs    int
 	Sandbox     SandboxConfig
@@ -49,6 +52,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.MaxProcs <= 0 {
 		cfg.MaxProcs = 64
 	}
+	if cfg.Container == "" {
+		cfg.Container = api.DefaultContainer
+	}
 	if cfg.Runtime == "" {
 		cfg.Runtime = "gvx"
 	}
@@ -71,7 +77,9 @@ func Run(ctx context.Context, cfg Config) error {
 	case "host":
 		a.rt = NewHostRuntime()
 	case "gvx":
-		a.cfg.Sandbox.Name = cfg.Name
+		// The sandbox name must be unique on the machine, because two
+		// containers of one node share it.
+		a.cfg.Sandbox.Name = cfg.Name + "-" + cfg.Container
 		rt, err := NewGvxRuntime(ctx, cfg.Sandbox)
 		if err != nil {
 			return err
@@ -86,8 +94,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	sandboxID, backend := a.rt.Info()
-	fmt.Printf("distgvx node %s ready: backend=%s sandbox=%s coordinator=%s\n",
-		a.nodeID, backend, sandboxID, cfg.Coordinator)
+	fmt.Printf("distgvx node %s ready: container=%s backend=%s sandbox=%s coordinator=%s\n",
+		a.nodeID, cfg.Container, backend, sandboxID, cfg.Coordinator)
 
 	go a.heartbeat(ctx, backend, sandboxID)
 	return a.poll(ctx)
@@ -95,10 +103,11 @@ func Run(ctx context.Context, cfg Config) error {
 
 func (a *Agent) register(ctx context.Context) error {
 	info := api.Node{
-		Name:    a.cfg.Name,
-		Backend: a.cfg.Runtime,
-		Image:   a.cfg.Sandbox.Image,
-		Shares:  a.cfg.Sandbox.Shares,
+		Name:      a.cfg.Name,
+		Container: a.cfg.Container,
+		Backend:   a.cfg.Runtime,
+		Image:     a.cfg.Sandbox.Image,
+		Shares:    a.cfg.Sandbox.Shares,
 	}
 	sandboxID, backend := a.rt.Info()
 	info.SandboxID = sandboxID
@@ -131,7 +140,7 @@ func (a *Agent) heartbeat(ctx context.Context, backend, sandboxID string) {
 		case <-tick.C:
 			hb := api.Heartbeat{Running: int(a.running.Load()), Total: int(a.total.Load())}
 			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := a.do(callCtx, http.MethodPost, "/v1/nodes/"+a.nodeID+"/heartbeat", hb, nil)
+			err := a.do(callCtx, http.MethodPost, "/v1/nodes/heartbeat?node="+url.QueryEscape(a.nodeID), hb, nil)
 			cancel()
 			if err != nil && !errors.Is(err, errNoContent) && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "distgvx node: heartbeat: %v\n", err)
@@ -191,6 +200,7 @@ func (a *Agent) exec(job api.Job) {
 	env = append(env,
 		fmt.Sprintf("DISTGVX_PID=%d", job.PID),
 		"DISTGVX_NODE="+a.cfg.Name,
+		"DISTGVX_CONTAINER="+a.cfg.Container,
 		"DISTGVX_COORDINATOR="+a.cfg.Coordinator,
 	)
 	if !hasEnvKey(env, "PATH") {

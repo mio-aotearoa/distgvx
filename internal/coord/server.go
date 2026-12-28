@@ -23,7 +23,9 @@ func Handler(st *Store, coordinator string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("POST /v1/nodes", h.register)
-	mux.HandleFunc("POST /v1/nodes/{id}/heartbeat", h.heartbeat)
+	// Node IDs contain a slash (name/container), so the heartbeat names its
+	// node in the query string instead of the path.
+	mux.HandleFunc("POST /v1/nodes/heartbeat", h.heartbeat)
 	mux.HandleFunc("GET /v1/jobs", h.jobs)
 	mux.HandleFunc("POST /v1/processes", h.start)
 	mux.HandleFunc("GET /v1/processes", h.list)
@@ -79,7 +81,12 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &hb) {
 		return
 	}
-	if !h.st.Heartbeat(r.PathValue("id"), hb) {
+	id := r.URL.Query().Get("node")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, api.Error{Error: "node is required"})
+		return
+	}
+	if !h.st.Heartbeat(id, hb) {
 		writeJSON(w, http.StatusNotFound, api.Error{Error: "unknown node"})
 		return
 	}

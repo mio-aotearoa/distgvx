@@ -3,10 +3,10 @@
 A distributed application kernel: a "hypervisor" that is not a hypervisor.
 
 `distgvx` runs **unmodified Linux binaries** as a pool of processes across
-machines. Each node runs one long-lived gvx sandbox (gVisor, user-space Linux
-kernel, no hardware virtualisation), and every distributed process is an exec
-inside that sandbox. The coordinator keeps one process table, one PID space and
-one filesystem contract:
+machines. A node runs one or more long-lived gvx sandboxes, called
+**containers** (gVisor, user-space Linux kernel, no hardware virtualisation),
+and every distributed process is an exec inside one of them. The coordinator
+keeps one process table, one PID space and one filesystem contract:
 
 * **One view of the filesystem.** Every node mounts the same shared paths at the
   same absolute paths, and every sandbox binds them at those paths unchanged:
@@ -14,8 +14,13 @@ one filesystem contract:
 * **One PID space.** The coordinator allocates a cluster PID for each process
   (`distgvx ps`, `distgvx kill`, `distgvx logs` all use it). The cluster PID is
   also in `$DISTGVX_PID` inside the process.
-* **Processes, not containers.** `distgvx run -- /bin/prog args` places one
-  process on the node with the fewest running processes.
+* **Containers are sandboxes, processes are the unit.** A container has its own
+  image, rootfs, PID namespace and network namespace, so two containers on one
+  machine are somewhat separated. `distgvx run -container NAME -- /bin/prog`
+  places one process in a container. Placement goes to the container with the
+  fewest running processes.
+* **One process tree.** All processes are children of the cluster, not of a
+  shell on one machine.
 
 `docs/RESEARCH.md` explains the papers behind these choices (Sprite, Plan 9,
 MOSIX, Kerrighed, gVisor studies) and why the shared filesystem is NFSv4.2.
@@ -35,6 +40,26 @@ Go 1.27.5 or newer:
 go build -o distgvx ./cmd/distgvx
 ```
 
+### Architectures
+
+| Host | Coordinator and CLI | gvx sandbox | How to run a node |
+| --- | --- | --- | --- |
+| x86-64 (amd64) | yes | yes | `distgvx node` |
+| arm64 | yes | yes | `distgvx node` |
+| riscv64 | yes | no | `distgvx node -runtime=host` |
+| riscv32 | no | no | not possible: Go has no Linux/riscv32 port |
+
+For riscv64, build the cross package:
+
+```sh
+nix build .#distgvx-riscv64
+```
+
+gvx runs guest code only for amd64 and arm64, and its host lockdown is
+per-process. On riscv64 the binary is complete, but a node must use
+`-runtime=host`, which gives no isolation. A 32-bit RISC-V machine cannot run
+the binary, because Go does not support the `linux/riscv32` target.
+
 ## Run a local two-node cluster
 
 ```sh
@@ -43,9 +68,11 @@ go build -o distgvx ./cmd/distgvx
 ./scripts/dev-cluster.sh down
 ```
 
-The script starts a coordinator on `127.0.0.1:7777` and two nodes. It needs no
-root. The backend defaults to `auto`, so gvx picks one. If the sandbox does not
-start, pass `DISTGVX_BACKEND=kvm` (needs `/dev/kvm`) or `host` (no isolation).
+The script starts a coordinator on `127.0.0.1:7777` and three containers: node
+`n1` with container `default` and container `extra`, and node `n2` with
+container `default`. It needs no root. The backend defaults to `auto`, so gvx
+picks one. If the sandbox does not start, pass `DISTGVX_BACKEND=kvm` (needs
+`/dev/kvm`) or `host` (no isolation).
 
 Or by hand:
 
@@ -56,9 +83,14 @@ distgvx serve -listen 127.0.0.1:7777 -token devtoken
 # terminal 2 (a node, gvx sandbox, shares existing /nix read-only)
 distgvx node -coordinator http://127.0.0.1:7777 -token devtoken -name n1
 
-# terminal 3
+# terminal 3 (a second, separate container on the same machine)
+distgvx node -coordinator http://127.0.0.1:7777 -token devtoken -name n1 \
+  -container extra -image ubuntu:24.04 -state-dir /var/tmp/distgvx-extra
+
+# terminal 4
 export DISTGVX_TOKEN=devtoken
-distgvx run -- /bin/sh -c 'echo "cluster pid $DISTGVX_PID on $DISTGVX_NODE"'
+distgvx run -- /bin/sh -c 'echo "cluster pid $DISTGVX_PID on $DISTGVX_NODE/$DISTGVX_CONTAINER"'
+distgvx run -container extra -- /bin/sh -c 'echo "in the extra container"'
 distgvx ps
 distgvx nodes
 distgvx cluster
@@ -120,7 +152,7 @@ Why NFSv4.2 for both kinds of share:
 | Path | What it is |
 | --- | --- |
 | `cmd/distgvx` | one binary: `serve` (coordinator), `node` (agent), client commands |
-| `internal/coord` | process table, cluster PID allocation, placement, log rings, HTTP API |
+| `internal/coord` | process table, cluster PID allocation, placement over containers, log rings, HTTP API |
 | `internal/agent` | registration, long-poll of jobs, exec, log batching, heartbeats |
 | `internal/agent/runtime.go` | gvx sandbox runtime (default) and host runtime (dev only) |
 | `internal/api` | wire types |
@@ -135,8 +167,11 @@ Why NFSv4.2 for both kinds of share:
   PID, `$DISTGVX_PID`, and the key for `distgvx ps/kill/logs`. The guest's
   `/proc` still shows Sentry-local PIDs. The fix is a gvx Sentry patch
   (`patches/gvx/README.md`, 0001).
-* One sandbox per node. Shares and the image are fixed when the node starts; a
-  new share needs a node restart. All processes on a node share one rootfs.
+* One container per node agent. A machine that needs two containers starts two
+  agents with different `-container`, `-state-dir` and `-meta-dir`. Shares and
+  the image are fixed when the agent starts; a new share needs a restart.
+  Containers share the host filesystem mounts but not the rootfs, the PID
+  namespace or the network namespace. Each agent has its own `-max-procs`.
 * The coordinator keeps the process table and logs in memory (1 MiB log ring per
   process). A coordinator restart loses history; running processes keep running.
 * `distgvx node -runtime=host` runs processes directly on the host. It is for

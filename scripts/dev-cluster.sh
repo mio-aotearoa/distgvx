@@ -28,7 +28,6 @@ if [[ -z ${DISTGVX_BIN:-} ]]; then
 fi
 
 up() {
-  mkdir -p "$state"/{n1,n2}
   "$bin" serve -listen "127.0.0.1:$port" -token "$token" >"$state/coordinator.log" 2>&1 &
   echo $! >"$state/coordinator.pid"
   for _ in $(seq 1 50); do
@@ -46,13 +45,19 @@ up() {
   mkdir -p "$state/share"
   shares+=("$state/share:rw")
 
-  for name in n1 n2; do
-    # Each sandbox needs its own hostfs metadata directory.
-    mkdir -p "$state/meta-$name"
+  # Instances: node name and container name. n1/extra is a second container
+  # on node n1, so one machine hosts two somewhat separated sandboxes.
+  for spec in n1:default n2:default n1:extra; do
+    name=${spec%%:*}
+    ctr=${spec#*:}
+    key="$name-$ctr"
+    # Each sandbox needs its own state and hostfs metadata directory.
+    mkdir -p "$state/meta-$key" "$state/$key"
     "$bin" node -coordinator "$coord" -token "$token" -name "$name" \
-      -backend "$backend" -state-dir "$state/$name" -meta-dir "$state/meta-$name" \
-      "${shares[@]}" >"$state/$name.log" 2>&1 &
-    echo $! >"$state/$name.pid"
+      -container "$ctr" -backend "$backend" -state-dir "$state/$key" \
+      -meta-dir "$state/meta-$key" \
+      "${shares[@]}" >"$state/$key.log" 2>&1 &
+    echo $! >"$state/$key.pid"
   done
   sleep 2
   "$bin" nodes -coordinator "$coord" || { echo "nodes did not register; see $state/*.log" >&2; return 1; }
@@ -69,7 +74,8 @@ down() {
 }
 
 demo() {
-  "$bin" run -coordinator "$coord" -- /bin/sh -c 'echo "hello from cluster pid $DISTGVX_PID on node $DISTGVX_NODE"'
+  "$bin" run -coordinator "$coord" -- /bin/sh -c 'echo "hello $DISTGVX_CONTAINER from cluster pid $DISTGVX_PID on node $DISTGVX_NODE"'
+  "$bin" run -coordinator "$coord" -container extra -- /bin/sh -c 'echo "hello $DISTGVX_CONTAINER from cluster pid $DISTGVX_PID on node $DISTGVX_NODE"'
   "$bin" run -coordinator "$coord" -- /bin/sh -c 'echo "stderr line" >&2; exit 3' || echo "exit code was $?"
   "$bin" ps -coordinator "$coord"
   "$bin" nodes -coordinator "$coord"

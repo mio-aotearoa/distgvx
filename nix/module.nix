@@ -97,6 +97,15 @@ in
         default = config.networking.hostName;
         description = "Node name that the coordinator places processes on.";
       };
+      container = lib.mkOption {
+        type = types.str;
+        default = "default";
+        description = ''
+          Container name of this agent. One agent is one gvx sandbox. To run
+          several containers on one machine, run several `distgvx node`
+          processes with different container names and state directories.
+        '';
+      };
       backend = lib.mkOption {
         type = types.str;
         default = "auto";
@@ -291,6 +300,7 @@ in
             "-coordinator ${cfg.coordinatorUrl}"
             "-token-file ${cfg.tokenFile}"
             "-name ${cfg.node.name}"
+            "-container ${cfg.node.container}"
             "-backend ${cfg.node.backend}"
             "-image ${cfg.node.image}"
             "-max-procs ${toString cfg.node.maxProcs}"

@@ -55,29 +55,39 @@ func New(token string) *Store {
 // Token returns the cluster token.
 func (s *Store) Token() string { return s.token }
 
-// Register adds or refreshes a node. The coordinator keeps the ID it issued
-// first, so a restarting agent keeps its name and its running count resets.
+// NodeID is the registry key of one container: "name/container". Two agents
+// with the same name but different containers are two registry entries.
+func NodeID(name, container string) string {
+	if container == "" {
+		container = api.DefaultContainer
+	}
+	return name + "/" + container
+}
+
+// Register adds or refreshes a container. The key is derived from the node name
+// and the container name, so a restarting agent keeps its identity and its
+// running count resets.
 func (s *Store) Register(n api.Node) api.Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n.Name == "" {
 		n.Name = n.ID
 	}
-	id := n.ID
-	if id == "" || s.nodes[id] == nil {
-		id = n.Name
+	if n.Container == "" {
+		n.Container = api.DefaultContainer
 	}
+	id := NodeID(n.Name, n.Container)
+	n.ID = id
+	now := time.Now()
 	if st, ok := s.nodes[id]; ok {
-		n.ID = id
 		n.StartedAt = st.node.StartedAt
-		n.LastSeen = time.Now()
+		n.LastSeen = now
 		n.Healthy = true
 		st.node = n
 		return n
 	}
-	n.ID = id
-	n.StartedAt = time.Now()
-	n.LastSeen = time.Now()
+	n.StartedAt = now
+	n.LastSeen = now
 	n.Healthy = true
 	s.nodes[id] = &nodeState{node: n, jobs: make(chan api.Job, 128)}
 	return n
@@ -144,7 +154,7 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id, err := s.pickLocked(req.Node)
+	id, err := s.pickLocked(req.Node, req.Container)
 	if err != nil {
 		return api.Process{}, err
 	}
@@ -154,6 +164,7 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 		PID:       s.nextPID,
 		Node:      st.node.Name,
 		NodeID:    id,
+		Container: st.node.Container,
 		Argv:      append([]string(nil), req.Argv...),
 		Env:       append([]string(nil), req.Env...),
 		Dir:       req.Dir,
@@ -172,49 +183,51 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 		Dir:  p.Dir,
 		User: p.User,
 	})
-	return p, nil
+	// Return the stored process, not the copy above: a full queue fails it at
+	// once, and the caller must see that state.
+	return ps.proc, nil
 }
 
-// pickLocked chooses a node: an explicit name or ID wins, otherwise the healthy
-// node with the fewest running processes, round robin on ties.
-func (s *Store) pickLocked(want string) (string, error) {
-	if want != "" {
-		id := ""
-		if _, ok := s.nodes[want]; ok {
-			id = want
-		} else {
-			for nid, st := range s.nodes {
-				if st.node.Name == want {
-					id = nid
-					break
-				}
-			}
-		}
-		if id == "" {
-			return "", fmt.Errorf("unknown node %q", want)
-		}
-		st := s.nodes[id]
-		if time.Since(st.node.LastSeen) > healthyWindow {
-			return "", fmt.Errorf("node %q is down", st.node.Name)
-		}
-		return id, nil
-	}
-	var ids []string
+// pickLocked chooses a container: an explicit node name or container ID wins,
+// otherwise the healthy container with the fewest running processes, round
+// robin on ties. An empty container name means "any container".
+func (s *Store) pickLocked(want, container string) (string, error) {
+	now := time.Now()
+	var candidates []string
 	for id, st := range s.nodes {
-		if time.Since(st.node.LastSeen) <= healthyWindow {
-			ids = append(ids, id)
+		if now.Sub(st.node.LastSeen) > healthyWindow {
+			continue
 		}
+		if want != "" && id != want && st.node.Name != want {
+			continue
+		}
+		if container != "" && st.node.Container != container {
+			continue
+		}
+		candidates = append(candidates, id)
 	}
-	if len(ids) == 0 {
+	if want != "" && len(candidates) == 0 {
+		if st, ok := s.nodes[want]; ok {
+			if now.Sub(st.node.LastSeen) > healthyWindow {
+				return "", fmt.Errorf("node %q is down", st.node.Name)
+			}
+			return "", fmt.Errorf("node %q is not in container %q", want, container)
+		}
+		return "", fmt.Errorf("unknown node %q", want)
+	}
+	if len(candidates) == 0 {
+		if container != "" {
+			return "", fmt.Errorf("no healthy node in container %q", container)
+		}
 		return "", errNoNode
 	}
-	sort.Strings(ids)
-	sort.SliceStable(ids, func(i, j int) bool {
-		return s.nodes[ids[i]].node.Running < s.nodes[ids[j]].node.Running
+	sort.Strings(candidates)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return s.nodes[candidates[i]].node.Running < s.nodes[candidates[j]].node.Running
 	})
-	best := s.nodes[ids[0]].node.Running
+	best := s.nodes[candidates[0]].node.Running
 	var ties []string
-	for _, id := range ids {
+	for _, id := range candidates {
 		if s.nodes[id].node.Running == best {
 			ties = append(ties, id)
 		}

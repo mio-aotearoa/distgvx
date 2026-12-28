@@ -80,7 +80,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `distgvx - process-level distribution with one filesystem view
 
   serve      run the coordinator (process table, PID allocation, placement)
-  node       run a node agent (one gvx sandbox per node)
+  node       run a node agent (one gvx sandbox: one container)
   run        start a process in the cluster and stream its output
   ps         list the cluster process table
   kill       send a signal to a cluster PID
@@ -199,6 +199,7 @@ func cmdNode(args []string) int {
 	var g globals
 	g.add(fs)
 	name := fs.String("name", "", "node name (default: hostname)")
+	container := fs.String("container", api.DefaultContainer, "container name; one sandbox per container, several per machine")
 	runtimeName := fs.String("runtime", "gvx", "process runtime: gvx (sandbox) or host (no isolation, dev only)")
 	backend := fs.String("backend", "auto", "gvx backend: auto, kvm, systrap, hvf, whpx")
 	image := fs.String("image", "alpine:3.20", "OCI image for the node sandbox")
@@ -240,6 +241,7 @@ func cmdNode(args []string) int {
 		Coordinator: g.coordinator,
 		Token:       token,
 		Name:        *name,
+		Container:   *container,
 		Runtime:     *runtimeName,
 		MaxProcs:    *maxProcs,
 		Sandbox: agent.SandboxConfig{
@@ -304,7 +306,8 @@ func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var g globals
 	g.add(fs)
-	node := fs.String("node", "", "place on this node")
+	node := fs.String("node", "", "place on this node (or node/container)")
+	container := fs.String("container", "", "place in a container with this name")
 	dir := fs.String("dir", "", "working directory in the guest")
 	user := fs.String("user", "", "guest user")
 	detach := fs.Bool("detach", false, "print the cluster PID and return")
@@ -329,11 +332,12 @@ func cmdRun(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	p, err := c.Start(ctx, api.StartRequest{
-		Argv: argv,
-		Env:  envv,
-		Dir:  *dir,
-		User: *user,
-		Node: *node,
+		Argv:      argv,
+		Env:       envv,
+		Dir:       *dir,
+		User:      *user,
+		Node:      *node,
+		Container: *container,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "distgvx run:", err)
@@ -343,7 +347,7 @@ func cmdRun(args []string) int {
 		fmt.Printf("%d\n", p.PID)
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "distgvx: pid %d on %s\n", p.PID, p.Node)
+	fmt.Fprintf(os.Stderr, "distgvx: pid %d on %s/%s\n", p.PID, p.Node, p.Container)
 
 	from := 0
 	for {
@@ -413,14 +417,14 @@ func cmdPs(args []string) int {
 		return 0
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "GPID\tNODE\tNODE-PID\tSTATE\tEXIT\tELAPSED\tCOMMAND")
+	fmt.Fprintln(w, "GPID\tNODE\tCONTAINER\tNODE-PID\tSTATE\tEXIT\tELAPSED\tCOMMAND")
 	for _, p := range procs {
 		elapsed := time.Since(p.StartedAt)
 		if p.EndedAt != nil {
 			elapsed = p.EndedAt.Sub(p.StartedAt)
 		}
-		fmt.Fprintf(w, "%d\t%s\t%d\t%s\t%s\t%s\t%s\n",
-			p.PID, p.Node, p.GuestPID, p.State, exitText(p), elapsed.Truncate(time.Millisecond), strings.Join(p.Argv, " "))
+		fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			p.PID, p.Node, p.Container, p.GuestPID, p.State, exitText(p), elapsed.Truncate(time.Millisecond), strings.Join(p.Argv, " "))
 	}
 	w.Flush()
 	return 0
@@ -531,13 +535,13 @@ func cmdNodes(args []string) int {
 		return 1
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tHEALTH\tBACKEND\tRUNNING\tTOTAL\tSANDBOX\tIMAGE")
+	fmt.Fprintln(w, "NAME\tCONTAINER\tHEALTH\tBACKEND\tRUNNING\tTOTAL\tSANDBOX\tIMAGE")
 	for _, n := range info.Nodes {
 		health := "down"
 		if n.Healthy {
 			health = "up"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n", n.Name, health, n.Backend, n.Running, n.Total, n.SandboxID, n.Image)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n", n.Name, n.Container, health, n.Backend, n.Running, n.Total, n.SandboxID, n.Image)
 	}
 	w.Flush()
 	return 0

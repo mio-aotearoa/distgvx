@@ -157,8 +157,9 @@ add to the worst-measured number in the system.
 
 Design consequences, all of them visible in `distgvx`:
 
-1. **One sandbox per node, many processes per sandbox.** Sandbox startup is ~1 s and is
-   paid once. A process start is an `exec` RPC into a live Sentry.
+1. **One sandbox per container, many processes per sandbox.** Sandbox startup is ~1 s
+   and is paid once. A process start is an `exec` RPC into a live Sentry. A node can
+   run several containers; each one is its own sandbox process.
 2. **No per-file RPC of our own.** File traffic goes straight to the host kernel through
    the gvx bind mount, which is a hostfs filesystem backed by pre-opened host handles.
 3. **Do not put small, hot files on a network share.** Nix store paths are large and

@@ -25,6 +25,9 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+
+      # One hash: the vendor tree does not depend on the target architecture.
+      vendorHash = "sha256-Nx0Z501a7UIS7tOGH5WqwhRfITf7zDc/Eb6QtH31pPQ=";
       eachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
       # Every patches/gvx/*.patch, in file name order. Empty is valid.
@@ -50,7 +53,7 @@
           version = "0.1.0";
           src = self;
           subPackages = [ "cmd/distgvx" ];
-          vendorHash = "sha256-Nx0Z501a7UIS7tOGH5WqwhRfITf7zDc/Eb6QtH31pPQ=";
+          inherit vendorHash;
           ldflags = [
             "-s"
             "-w"
@@ -71,6 +74,34 @@
           src = gvx;
           patches = gvxPatches pkgs;
         };
+
+        # RISC-V 64-bit cross build. gvx has no RISC-V guest backend, so this
+        # binary runs processes with -runtime=host only. The coordinator and
+        # the CLI are complete. There is no 32-bit RISC-V target: Go has no
+        # linux/riscv32 port at all.
+        distgvx-riscv64 =
+          (pkgs.pkgsCross.riscv64.buildGoModule {
+            pname = "distgvx";
+            version = "0.1.0";
+            src = self;
+            subPackages = [ "cmd/distgvx" ];
+            inherit vendorHash;
+            ldflags = [
+              "-s"
+              "-w"
+            ];
+            meta = {
+              description = "distgvx for riscv64 (host runtime only)";
+              mainProgram = "distgvx";
+              license = pkgs.lib.licenses.asl20;
+            };
+          }).overrideAttrs
+            (old: {
+              # gvx is excluded on riscv64, so the binary is pure Go.
+              env = (old.env or { }) // {
+                CGO_ENABLED = "0";
+              };
+            });
       });
 
       devShells = eachSystem (pkgs: {
@@ -131,6 +162,24 @@
 
       checks = eachSystem (pkgs: {
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx;
+
+        # `nix flake check` runs the Go unit tests.
+        go-tests = pkgs.buildGoModule {
+          pname = "distgvx-tests";
+          version = "0.1.0";
+          src = self;
+          inherit vendorHash;
+          doCheck = false;
+          buildPhase = ''
+            runHook preBuild
+            go test ./...
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p $out
+            touch $out/ok
+          '';
+        };
       });
     };
 }

@@ -1,0 +1,598 @@
+package coord
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gfire-sigs/distgvx/internal/api"
+)
+
+func node(name, container string) api.Node {
+	return api.Node{Name: name, Container: container, Backend: "gvx", Image: "alpine:3.20"}
+}
+
+// aged sets the last heartbeat of a container into the past.
+func aged(st *Store, id string, age time.Duration) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.nodes[id].node.LastSeen = time.Now().Add(-age)
+}
+
+func mustRegister(t *testing.T, st *Store, n api.Node) api.Node {
+	t.Helper()
+	out := st.Register(n)
+	if out.ID == "" {
+		t.Fatalf("register %q: empty id", n.Name)
+	}
+	return out
+}
+
+func TestNodeID(t *testing.T) {
+	cases := []struct {
+		name, container, want string
+	}{
+		{"n1", "default", "n1/default"},
+		{"n1", "extra", "n1/extra"},
+		{"n1", "", "n1/default"},
+	}
+	for _, c := range cases {
+		if got := NodeID(c.name, c.container); got != c.want {
+			t.Errorf("NodeID(%q, %q) = %q, want %q", c.name, c.container, got, c.want)
+		}
+	}
+}
+
+func TestRegisterKeyAndDefaults(t *testing.T) {
+	st := New("tok")
+	a := mustRegister(t, st, api.Node{Name: "n1"})
+	if a.ID != "n1/default" || a.Container != "default" {
+		t.Fatalf("got id %q container %q", a.ID, a.Container)
+	}
+	b := mustRegister(t, st, node("n1", "extra"))
+	if b.ID != "n1/extra" {
+		t.Fatalf("second container got id %q", b.ID)
+	}
+	if got := len(st.Nodes()); got != 2 {
+		t.Fatalf("registered containers = %d, want 2", got)
+	}
+}
+
+func TestRegisterKeepsStartedAtAndRefreshes(t *testing.T) {
+	st := New("tok")
+	first := mustRegister(t, st, node("n1", "default"))
+	time.Sleep(2 * time.Millisecond)
+	again := st.Register(node("n1", "default"))
+	if !again.StartedAt.Equal(first.StartedAt) {
+		t.Fatalf("started at changed: %v -> %v", first.StartedAt, again.StartedAt)
+	}
+	if len(st.Nodes()) != 1 {
+		t.Fatalf("re-register created a new container entry")
+	}
+}
+
+func TestNodesHealthWindow(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	mustRegister(t, st, node("n2", "default"))
+	aged(st, "n2/default", healthyWindow+time.Second)
+
+	nodes := st.Nodes()
+	if len(nodes) != 2 {
+		t.Fatalf("nodes = %d", len(nodes))
+	}
+	for _, n := range nodes {
+		if n.Healthy != (n.Name == "n1") {
+			t.Errorf("%s healthy = %v", n.Name, n.Healthy)
+		}
+	}
+	if nodes[0].Name != "n1" || nodes[1].Name != "n2" {
+		t.Errorf("nodes are not sorted by name: %v", nodes)
+	}
+}
+
+func TestHeartbeat(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	aged(st, id, healthyWindow+time.Second)
+	if !st.Heartbeat(id, api.Heartbeat{Running: 3, Total: 7}) {
+		t.Fatal("heartbeat for known node failed")
+	}
+	for _, n := range st.Nodes() {
+		if !n.Healthy || n.Running != 3 || n.Total != 7 {
+			t.Fatalf("node after heartbeat = %+v", n)
+		}
+	}
+	if st.Heartbeat("nope/default", api.Heartbeat{}) {
+		t.Fatal("heartbeat for unknown node was accepted")
+	}
+}
+
+func TestSharesMostRestrictive(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, api.Node{Name: "n1", Shares: []api.Share{
+		{Path: "/nix", Mode: "ro"},
+		{Path: "/home", Mode: "rw"},
+	}})
+	mustRegister(t, st, api.Node{Name: "n2", Shares: []api.Share{
+		{Path: "/nix", Mode: "rw"},
+		{Path: "/workspace", Mode: "rw"},
+	}})
+	got := st.Shares()
+	want := []api.Share{
+		{Path: "/home", Mode: "rw"},
+		{Path: "/nix", Mode: "ro"},
+		{Path: "/workspace", Mode: "rw"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("shares = %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("share %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestStartAllocatesPIDsAndQueuesJob(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+
+	first, err := st.Start(api.StartRequest{Argv: []string{"/bin/echo", "hi"}, Env: []string{"A=1"}})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	second, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if second.PID != first.PID+1 {
+		t.Errorf("pids %d then %d are not consecutive", first.PID, second.PID)
+	}
+	if first.Node != "n1" || first.Container != "default" || first.NodeID != id {
+		t.Errorf("placement = %+v", first)
+	}
+	if first.State != api.StatePending {
+		t.Errorf("initial state = %q", first.State)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	job, err := st.WaitJob(ctx, id)
+	if err != nil {
+		t.Fatalf("wait job: %v", err)
+	}
+	if job.Kind != api.JobExec || job.PID != first.PID || job.Argv[0] != "/bin/echo" {
+		t.Fatalf("job = %+v", job)
+	}
+	next, err := st.WaitJob(ctx, id)
+	if err != nil {
+		t.Fatalf("wait job: %v", err)
+	}
+	if next.PID != second.PID || next.ID == job.ID {
+		t.Fatalf("second job = %+v", next)
+	}
+}
+
+func TestStartRejectsEmptyArgv(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	if _, err := st.Start(api.StartRequest{}); err == nil {
+		t.Fatal("empty argv was accepted")
+	}
+}
+
+func TestStartCopiesArgvAndEnv(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	argv := []string{"/bin/echo", "hi"}
+	env := []string{"A=1"}
+	p, err := st.Start(api.StartRequest{Argv: argv, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv[0] = "changed"
+	env[0] = "changed"
+	got, _ := st.Process(p.PID)
+	if got.Argv[0] != "/bin/echo" || got.Env[0] != "A=1" {
+		t.Fatalf("store kept references to the caller slices: %+v", got)
+	}
+}
+
+func TestPlacementFewestRunning(t *testing.T) {
+	st := New("tok")
+	busy := mustRegister(t, st, node("n1", "default")).ID
+	idle := mustRegister(t, st, node("n2", "default")).ID
+	st.Heartbeat(busy, api.Heartbeat{Running: 5})
+	st.Heartbeat(idle, api.Heartbeat{Running: 1})
+
+	for i := 0; i < 3; i++ {
+		p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+		if err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if p.NodeID != idle {
+			t.Fatalf("placed on %s, want the idle node", p.NodeID)
+		}
+	}
+}
+
+func TestPlacementRoundRobinOnTies(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	mustRegister(t, st, node("n2", "default"))
+
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+		if err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		seen[p.NodeID]++
+	}
+	if seen["n1/default"] != 2 || seen["n2/default"] != 2 {
+		t.Fatalf("tie distribution = %v, want 2 and 2", seen)
+	}
+}
+
+func TestPlacementNodeOverride(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	mustRegister(t, st, node("n2", "default"))
+
+	byName, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n2"})
+	if err != nil {
+		t.Fatalf("start by name: %v", err)
+	}
+	if byName.NodeID != "n2/default" {
+		t.Errorf("by name placed on %q", byName.NodeID)
+	}
+	byID, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n1/default"})
+	if err != nil {
+		t.Fatalf("start by id: %v", err)
+	}
+	if byID.NodeID != "n1/default" {
+		t.Errorf("by id placed on %q", byID.NodeID)
+	}
+	if _, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "nope"}); err == nil {
+		t.Error("unknown node was accepted")
+	}
+}
+
+func TestPlacementContainerFilter(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	extra := mustRegister(t, st, node("n1", "extra")).ID
+	mustRegister(t, st, node("n2", "default"))
+
+	p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Container: "extra"})
+	if err != nil {
+		t.Fatalf("start in container: %v", err)
+	}
+	if p.NodeID != extra || p.Container != "extra" {
+		t.Fatalf("placed on %q container %q", p.NodeID, p.Container)
+	}
+	if _, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Container: "missing"}); err == nil {
+		t.Fatal("unknown container was accepted")
+	}
+}
+
+func TestPlacementDownNode(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	aged(st, "n1/default", healthyWindow+time.Second)
+
+	if _, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}}); err == nil {
+		t.Fatal("placed on a down node")
+	}
+	if _, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n1"}); err == nil {
+		t.Fatal("explicit placement on a down node was accepted")
+	}
+}
+
+func TestQueueFullFailsProcess(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+
+	var last api.Process
+	for i := 0; i < 129; i++ {
+		p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+		if err != nil {
+			t.Fatalf("start %d: %v", i, err)
+		}
+		last = p
+	}
+	if last.State != api.StateFailed || !strings.Contains(last.Error, "queue is full") {
+		t.Fatalf("last process = %+v, want failed with a full queue", last)
+	}
+	if len(st.nodes[id].jobs) != 128 {
+		t.Errorf("queue length = %d, want the 128 buffered jobs", len(st.nodes[id].jobs))
+	}
+}
+
+func TestReapFailsProcessesOfDownNode(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	alive := mustRegister(t, st, node("n2", "default")).ID
+
+	pending, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Started(running.PID, 9)
+	other, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Started(other.PID, 9)
+
+	aged(st, id, healthyWindow+time.Second)
+	if len(st.nodes[id].jobs) == 0 {
+		t.Fatal("expected queued jobs before reap")
+	}
+	st.Reap()
+
+	for _, pid := range []int32{pending.PID, running.PID} {
+		p, _ := st.Process(pid)
+		if p.State != api.StateFailed || p.Error == "" || p.EndedAt == nil {
+			t.Errorf("pid %d after reap = %+v, want failed", pid, p)
+		}
+	}
+	if got, _ := st.Process(other.PID); got.State != api.StateRunning {
+		t.Errorf("process on the live node changed to %q", got.State)
+	}
+	if n := len(st.nodes[id].jobs); n != 0 {
+		t.Errorf("queued jobs after reap = %d, want 0", n)
+	}
+	if _, ok := st.nodes[alive]; !ok {
+		t.Error("live node disappeared")
+	}
+
+	// A second reap must not change anything.
+	st.Reap()
+	if p, _ := st.Process(pending.PID); p.State != api.StateFailed {
+		t.Errorf("reap is not idempotent: %+v", p)
+	}
+}
+
+func TestSignal(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	p, err := st.Start(api.StartRequest{Argv: []string{"/bin/sleep", "10"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drain the exec job.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := st.WaitJob(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Signal(p.PID, ""); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	job, err := st.WaitJob(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Kind != api.JobSignal || job.PID != p.PID || job.Signal != "SIGTERM" {
+		t.Fatalf("signal job = %+v", job)
+	}
+
+	st.Exit(p.PID, api.ExitReport{ExitCode: 0})
+	if err := st.Signal(p.PID, "SIGKILL"); err == nil {
+		t.Fatal("signal to a finished process was accepted")
+	}
+	if err := st.Signal(99999, "SIGKILL"); err == nil {
+		t.Fatal("signal to an unknown pid was accepted")
+	}
+}
+
+func TestStartedAndExitStates(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+
+	cases := []struct {
+		pid  int32
+		rep  api.ExitReport
+		want string
+	}{
+		{1, api.ExitReport{ExitCode: 0}, api.StateExited},
+		{2, api.ExitReport{ExitCode: 3}, api.StateExited},
+		{3, api.ExitReport{Signal: 15}, api.StateKilled},
+		{4, api.ExitReport{ExitCode: 127, Error: "boom"}, api.StateFailed},
+	}
+	for _, c := range cases {
+		p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Started(p.PID, 42) {
+			t.Fatalf("started pid %d", p.PID)
+		}
+		got, _ := st.Process(p.PID)
+		if got.State != api.StateRunning || got.GuestPID != 42 {
+			t.Fatalf("after started = %+v", got)
+		}
+		if !st.Exit(p.PID, c.rep) {
+			t.Fatalf("exit pid %d", p.PID)
+		}
+		got, _ = st.Process(p.PID)
+		if got.State != c.want {
+			t.Errorf("rep %+v gave state %q, want %q", c.rep, got.State, c.want)
+		}
+		if got.EndedAt == nil || !got.Done() {
+			t.Errorf("process not marked done: %+v", got)
+		}
+	}
+	if st.Started(99999, 1) || st.Exit(99999, api.ExitReport{}) {
+		t.Error("unknown pid was accepted")
+	}
+}
+
+func TestAppendLogAndLogBytes(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	p, _ := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+
+	st.AppendLog(p.PID, []api.LogRecord{
+		{Stream: api.StreamStdout, Data: []byte("hello")},
+		{Stream: api.StreamStderr, Data: []byte("oops")},
+	})
+	got, _ := st.Process(p.PID)
+	if got.LogBytes != 9 {
+		t.Errorf("log bytes = %d, want 9", got.LogBytes)
+	}
+
+	page, err := st.Logs(context.Background(), p.PID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 2 || page.Next != 2 || page.From != 0 {
+		t.Fatalf("page = %+v", page)
+	}
+	if string(page.Records[1].Data) != "oops" || page.Records[1].Stream != api.StreamStderr {
+		t.Errorf("second record = %+v", page.Records[1])
+	}
+
+	// Reading from the end returns nothing and does not move Next back.
+	empty, _ := st.Logs(context.Background(), p.PID, page.Next, false)
+	if len(empty.Records) != 0 || empty.Next != 2 {
+		t.Fatalf("empty page = %+v", empty)
+	}
+	if _, err := st.Logs(context.Background(), p.PID, 9999, false); err != nil {
+		t.Errorf("from past the end: %v", err)
+	}
+	if _, err := st.Logs(context.Background(), 99999, 0, false); err == nil {
+		t.Error("logs of an unknown pid were accepted")
+	}
+}
+
+func TestLogsWaitWakesOnAppend(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	p, _ := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+
+	done := make(chan api.LogPage, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		page, err := st.Logs(ctx, p.PID, 0, true)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- page
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	st.AppendLog(p.PID, []api.LogRecord{{Stream: api.StreamStdout, Data: []byte("late")}})
+
+	select {
+	case page := <-done:
+		if len(page.Records) != 1 || string(page.Records[0].Data) != "late" {
+			t.Fatalf("woken page = %+v", page)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiting log read did not wake up")
+	}
+}
+
+func TestLogsWaitTimesOut(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	p, _ := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	page, err := st.Logs(ctx, p.PID, 0, true)
+	if err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	if time.Since(start) < 40*time.Millisecond {
+		t.Error("waiting read returned early")
+	}
+	if len(page.Records) != 0 || page.Next != 0 {
+		t.Fatalf("page after timeout = %+v", page)
+	}
+}
+
+func TestLogRingIsBounded(t *testing.T) {
+	b := newLogBuf(10)
+	b.add([]api.LogRecord{{Data: []byte("aaaa")}, {Data: []byte("bbbb")}})
+	if b.base != 0 {
+		t.Fatalf("base = %d, want 0", b.base)
+	}
+	b.add([]api.LogRecord{{Data: []byte("cccc")}})
+	recs, next := b.page(0)
+	if b.base != 1 || len(recs) != 2 || next != 3 {
+		t.Fatalf("after trim base=%d recs=%d next=%d", b.base, len(recs), next)
+	}
+	if string(recs[0].Data) != "bbbb" {
+		t.Errorf("oldest record = %q, want bbbb", recs[0].Data)
+	}
+	// A reader that fell behind starts at the oldest kept record.
+	recs, next = b.page(0)
+	if len(recs) != 2 || next != 3 {
+		t.Fatalf("page from a stale index = %+v", recs)
+	}
+	// One record larger than the ring is still kept.
+	b.add([]api.LogRecord{{Data: make([]byte, 50)}})
+	recs, _ = b.page(0)
+	if len(recs) != 1 {
+		t.Fatalf("ring kept %d records, want the single oversized one", len(recs))
+	}
+}
+
+func TestProcessesSorted(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	var want []int32
+	for i := 0; i < 5; i++ {
+		p, _ := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+		want = append(want, p.PID)
+	}
+	got := st.Processes()
+	if len(got) != len(want) {
+		t.Fatalf("processes = %d", len(got))
+	}
+	for i := range got {
+		if got[i].PID != want[i] {
+			t.Fatalf("process %d = %d, want %d", i, got[i].PID, want[i])
+		}
+	}
+	if _, ok := st.Process(1); ok {
+		t.Error("unknown pid was found")
+	}
+}
+
+func TestClusterInfo(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, api.Node{Name: "n1", Container: "default", Shares: []api.Share{{Path: "/nix", Mode: "ro"}}})
+	info := st.Cluster("http://127.0.0.1:7777")
+	if info.Coordinator != "http://127.0.0.1:7777" || info.APIVersion != api.APIVersion {
+		t.Fatalf("cluster info = %+v", info)
+	}
+	if len(info.Nodes) != 1 || len(info.Shares) != 1 {
+		t.Fatalf("cluster info = %+v", info)
+	}
+}
+
+func TestWaitJobContext(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := st.WaitJob(ctx, id); err == nil {
+		t.Fatal("wait job without any job returned")
+	}
+	if _, err := st.WaitJob(context.Background(), "nope/default"); err == nil {
+		t.Fatal("wait job on an unknown node returned")
+	}
+}

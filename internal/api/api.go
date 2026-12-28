@@ -18,10 +18,17 @@ type Share struct {
 	Mode string `json:"mode"`
 }
 
-// Node is one registered node agent.
+// DefaultContainer is the container name a node uses when it does not name
+// one. A container is one gvx sandbox; a node can run several, each with its
+// own image, rootfs, PID namespace and network namespace.
+const DefaultContainer = "default"
+
+// Node is one registered container: one node agent, one sandbox. Name is the
+// machine; Container tells apart several sandboxes on that machine.
 type Node struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
+	Container string    `json:"container"`
 	Addr      string    `json:"addr,omitempty"`
 	SandboxID string    `json:"sandbox_id,omitempty"`
 	Backend   string    `json:"backend,omitempty"`
@@ -51,6 +58,7 @@ type Process struct {
 	PID       int32      `json:"pid"`
 	Node      string     `json:"node"`
 	NodeID    string     `json:"node_id"`
+	Container string     `json:"container"`
 	GuestPID  int32      `json:"guest_pid,omitempty"`
 	Argv      []string   `json:"argv"`
 	Env       []string   `json:"env,omitempty"`
@@ -78,6 +86,9 @@ type StartRequest struct {
 	Dir  string   `json:"dir,omitempty"`
 	User string   `json:"user,omitempty"`
 	Node string   `json:"node,omitempty"` // node name or ID; empty means "pick one"
+	// Container restricts placement to containers with this name. Empty means
+	// any container.
+	Container string `json:"container,omitempty"`
 }
 
 // Job kinds. A node receives jobs from the coordinator's long poll.
