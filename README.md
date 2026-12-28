@@ -33,12 +33,14 @@ Nix (recommended):
 ```sh
 nix build .#distgvx          # ./result/bin/distgvx
 nix develop                  # go, gopls, golangci-lint, ...
+nix flake check              # build, distgvx tests and the gvx patch tests
 ```
 
 Go 1.27.5 or newer:
 
 ```sh
 go build -o distgvx ./cmd/distgvx
+go test ./...                # this does not run the gvx patch tests
 ```
 
 ### Architectures

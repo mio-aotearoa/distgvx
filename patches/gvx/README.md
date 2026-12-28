@@ -29,6 +29,11 @@ Rules for a patch:
 5. `git add` the patch file. Nix copies tracked files only, so a patch that is
    not added to git is never seen by the build.
 
+The tests of the three patches run in `nix flake check` through the `gvx-tests`
+check. It builds the patched gvx source and runs only the tests of the changed
+code; the rest of the gvx suite needs `/dev/kvm` or root. A new patch must add
+its test name to the `-run` pattern in `flake.nix`.
+
 ## Series
 
 ### 0001: project the cluster PID into the guest (`0001-project-cluster-pid.patch`)
@@ -148,8 +153,11 @@ loader because that is where Linux also fixes the address.
 **Why not in `distgvx`.** The address is chosen by the Sentry before the guest
 starts; no control-API call can change it.
 
-**Test.** `pkg/sentry/loader/elf_interp_test.go` checks that the offset is above
-zero and inside the mmap layout:
+**Test.** `pkg/sentry/loader/elf_interp_test.go` draws the offset 64 times for
+two layouts: the host layout, where the result must also be inside the layout,
+and a small layout with no room for the preferred base, where the arch code
+takes its 2/3 fallback. Every draw must be above zero. A second test checks that
+the address is randomized.
 
 ```sh
 go test ./pkg/sentry/loader -run TestInterpreterLoadOffset

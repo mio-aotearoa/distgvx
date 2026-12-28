@@ -198,6 +198,34 @@
             touch $out/ok
           '';
         };
+
+        # The unit tests that come with patches/gvx. `go test ./...` for
+        # distgvx never builds them, because gvx is vendored and its tests are
+        # dropped. Run the patched gvx tests here, so `nix flake check` covers
+        # the patch series. Only the tests of the touched code run: the rest
+        # of the suite needs /dev/kvm or root.
+        gvx-tests =
+          let
+            src = gvxSrcFor pkgs;
+          in
+          pkgs.buildGoModule {
+            pname = "gvx-tests";
+            version = "0.0.0";
+            inherit src;
+            vendorHash = "sha256-nxT+RIwuSs6rMt3sSfdpelAdO7M7SPhGUjHS9im4R60=";
+            doCheck = false;
+            buildPhase = ''
+              runHook preBuild
+              go test -count=1 -v \
+                -run 'Test(ReserveTID|AllocateTID|ClearReservedTID|SequencedOutput|StreamOutWriter|InterpreterLoadOffset)' \
+                ./pkg/gvx/ ./pkg/sentry/kernel/ ./pkg/sentry/loader/
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir -p $out
+              touch $out/ok
+            '';
+          };
       });
     };
 }
