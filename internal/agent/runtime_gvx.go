@@ -83,8 +83,7 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		mounts = append(mounts, m)
 	}
 
-	sb, err := gvx.New(ctx, gvx.Config{
-		Platform:        gvx.PlatformType(cfg.Backend),
+	sb, backend, err := startSandbox(ctx, cfg, gvx.Config{
 		NetworkMode:     gvx.NetModeNAT,
 		OCIImage:        cfg.Image,
 		OCICacheDir:     filepath.Join(cfg.StateDir, "layers"),
@@ -104,7 +103,7 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	r := &gvxRuntime{cfg: cfg, sb: sb, cancel: cancel, backend: cfg.Backend}
+	r := &gvxRuntime{cfg: cfg, sb: sb, cancel: cancel, backend: backend}
 
 	go func() {
 		if err := sb.ServeControl(runCtx); err != nil && !errors.Is(err, context.Canceled) {
@@ -115,6 +114,10 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		code, err := sb.Run(runCtx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "distgvx node: sandbox stopped: %v\n", err)
+		} else if code >= 128 {
+			// The guest init died from a signal. This is the usual sign of a
+			// backend that cannot run the image on this host; name a fix.
+			fmt.Fprintf(os.Stderr, "distgvx node: sandbox exited with %d (guest killed by signal %d; use -backend=kvm or another image if this repeats)\n", code, code-128)
 		} else {
 			fmt.Fprintf(os.Stderr, "distgvx node: sandbox exited with %d\n", code)
 		}
@@ -144,6 +147,40 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		r.sandbox = id
 	}
 	return r, nil
+}
+
+// backendOrder lists the sandbox backends to try for a -backend value. "auto"
+// tries KVM first and then systrap: KVM is faster and needs /dev/kvm, while
+// systrap needs no device. A named backend is the only choice.
+func backendOrder(name string) []string {
+	switch name {
+	case "", "auto":
+		return []string{"kvm", "systrap"}
+	}
+	return []string{name}
+}
+
+// startSandbox opens the sandbox with the first backend that works. gvx opens
+// the backend before it applies the host lockdown, so a backend that is not
+// available can be replaced without harm. Every other error is final.
+func startSandbox(ctx context.Context, cfg SandboxConfig, gc gvx.Config) (*gvx.Sandbox, string, error) {
+	order := backendOrder(cfg.Backend)
+	var lastErr error
+	for i, backend := range order {
+		gc.Platform = gvx.PlatformType(backend)
+		sb, err := gvx.New(ctx, gc)
+		if err == nil {
+			if i > 0 {
+				fmt.Fprintf(os.Stderr, "distgvx node: backend %s unavailable (%v); using %s\n", order[0], lastErr, backend)
+			}
+			return sb, backend, nil
+		}
+		if !errors.Is(err, gvx.ErrPlatformUnavailable) || i == len(order)-1 {
+			return nil, "", err
+		}
+		lastErr = err
+	}
+	return nil, "", lastErr
 }
 
 // execStartRequest adds the fields of the distgvx gvx patches to the gvx

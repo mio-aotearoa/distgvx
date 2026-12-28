@@ -206,7 +206,7 @@ func cmdNode(args []string) int {
 	name := fs.String("name", "", "node name (default: hostname)")
 	container := fs.String("container", api.DefaultContainer, "container name; one sandbox per container, several per machine")
 	runtimeName := fs.String("runtime", "gvx", "process runtime: gvx (sandbox) or host (no isolation, dev only)")
-	backend := fs.String("backend", "auto", "gvx backend: auto, kvm, systrap, hvf, whpx")
+	backend := fs.String("backend", "auto", "gvx backend: auto (try kvm, then systrap), kvm, systrap, hvf, whpx")
 	image := fs.String("image", "alpine:3.20", "OCI image for the node sandbox")
 	workdir := fs.String("workdir", "", "default working directory inside the sandbox")
 	stateDir := fs.String("state-dir", "/var/tmp/distgvx", "local state directory (control token, layer cache)")

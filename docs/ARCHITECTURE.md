@@ -158,11 +158,23 @@ node for PID allocation, exactly the trade-off Sprite documented.
 
 ## 7. Security model
 
-* Default backend on Linux is `systrap` (gvx): no `/dev/kvm`, no root, no
-  hypervisor. `kvm` is available when present and faster. Rendering the
-  isolation claim precisely: a compromised guest must first break the Sentry
+* The backend is chosen at node start. `auto` (the default) tries `kvm` first,
+  then `systrap`. gvx opens a backend before it applies the host lockdown, so a
+  backend that is not available is replaced without harm; the node log names
+  the backend it uses.
+* Default isolation on Linux is the gvx Sentry with `systrap`: no `/dev/kvm`, no
+  root, no hypervisor. `kvm` is faster and is used when it is available.
+  Rendering the isolation claim precisely: a compromised guest must first
+  break the Sentry
   (Go, narrow host syscall surface, seccomp) and then the Landlock rules of the
   locked-down host process.
+* A backend can fail on a host for reasons outside distgvx. One case is seen
+  with gvx systrap on a new kernel and CPU: a musl dynamic binary (the alpine
+  image) dies with signal 11 at the first instruction, while a static or glibc
+  binary runs. The same musl image runs with kvm, and a glibc image
+  (`debian:stable-slim`) runs with systrap. Upstream gvx shows the same fault
+  without the distgvx patches. The node log prints the signal and a hint; use
+  `-backend=kvm` or a glibc image.
 * Shares are the intended escape hatch. A read-write share is a shared directory
   on the host: the guest can write it, and so can every other node's processes.
 * The cluster token is a shared secret over plain HTTP. Put the coordinator

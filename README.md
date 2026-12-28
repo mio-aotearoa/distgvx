@@ -71,9 +71,12 @@ the binary, because Go does not support the `linux/riscv32` target.
 
 The script starts a coordinator on `127.0.0.1:7777` and three containers: node
 `n1` with container `default` and container `extra`, and node `n2` with
-container `default`. It needs no root. The backend defaults to `auto`, so gvx
-picks one. If the sandbox does not start, pass `DISTGVX_BACKEND=kvm` (needs
-`/dev/kvm`) or `host` (no isolation).
+container `default`. It needs no root. The backend defaults to `auto`: the
+node tries `kvm` (needs `/dev/kvm`) and then `systrap` (needs no device), and
+prints which one it uses. Force one with `DISTGVX_BACKEND=kvm` or `systrap`, or
+use `host` for no isolation. If the guest init dies with signal 11 at startup,
+the backend cannot run that image on the host: try `-backend=kvm` or a glibc
+image such as `-image debian:stable-slim`.
 
 Or by hand:
 
