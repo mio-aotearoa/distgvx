@@ -206,7 +206,7 @@ func (a *Agent) exec(job api.Job) {
 	if !hasEnvKey(env, "PATH") {
 		env = append(env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
-	spec := ExecSpec{Argv: job.Argv, Env: env, Dir: job.Dir, User: job.User}
+	spec := ExecSpec{Argv: job.Argv, Env: env, Dir: job.Dir, User: job.User, Stdin: job.Stdin, ProjectedPID: job.PID}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	guestPID, err := a.rt.Start(ctx, spec, sink)

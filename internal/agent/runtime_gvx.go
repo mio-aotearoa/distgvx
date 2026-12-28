@@ -146,12 +146,25 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 	return r, nil
 }
 
+// execStartRequest adds the distgvx patch 0001 field to the gvx request. The
+// embedded struct keeps the other fields in the same JSON. An unpatched gvx
+// ignores the unknown field, so distgvx also builds against upstream gvx; only
+// the PID projection needs the patch.
+type execStartRequest struct {
+	control.ExecStartRequest
+	ProjectedPID int32 `json:"projected_pid,omitempty"`
+}
+
 func (r *gvxRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int32, error) {
-	req := control.ExecStartRequest{
-		Argv:    spec.Argv,
-		Env:     spec.Env,
-		WorkDir: spec.Dir,
-		User:    spec.User,
+	req := execStartRequest{
+		ExecStartRequest: control.ExecStartRequest{
+			Argv:    spec.Argv,
+			Env:     spec.Env,
+			WorkDir: spec.Dir,
+			User:    spec.User,
+			Stdin:   len(spec.Stdin) > 0,
+		},
+		ProjectedPID: spec.ProjectedPID,
 	}
 	stream, err := r.client.OpenStream(ctx, control.MethodExecStart, req)
 	if err != nil {
@@ -163,7 +176,24 @@ func (r *gvxRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int32
 		return 0, err
 	}
 	go r.pump(stream, sink)
+	if len(spec.Stdin) > 0 {
+		go feedStdin(stream, spec.Stdin)
+	}
 	return started.PID, nil
+}
+
+// feedStdin writes the captured input and then closes the channel, so the
+// guest reads EOF when the input ends.
+func feedStdin(stream *control.Stream, data []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := stream.WriteData(ctx, control.ChannelStdin, data, false); err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx node: write stdin: %v\n", err)
+		return
+	}
+	if err := stream.CloseChannel(control.ChannelStdin); err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx node: close stdin: %v\n", err)
+	}
 }
 
 // pump copies guest stdout and stderr and reports the exit event.

@@ -110,6 +110,25 @@ func TestHostRuntimeSignal(t *testing.T) {
 	}
 }
 
+func TestHostRuntimeStdin(t *testing.T) {
+	rt := NewHostRuntime()
+	defer rt.Close()
+	sink := newRecordingSink()
+	if _, err := rt.Start(context.Background(), ExecSpec{
+		Argv:  []string{"/bin/sh", "-c", `while IFS= read -r line; do echo "$line"; done`},
+		Env:   []string{"PATH=/usr/bin:/bin"},
+		Stdin: []byte("piped input\n"),
+	}, sink); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if ex := sink.waitExit(t); ex.code != 0 {
+		t.Fatalf("exit = %+v", ex)
+	}
+	if got := sink.output(); got != "piped input\n" {
+		t.Fatalf("output = %q, want the piped input echoed back", got)
+	}
+}
+
 func TestHostRuntimeRejectsBadInput(t *testing.T) {
 	rt := NewHostRuntime()
 	defer rt.Close()

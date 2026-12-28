@@ -53,8 +53,11 @@ up() {
     key="$name-$ctr"
     # Each sandbox needs its own state and hostfs metadata directory.
     mkdir -p "$state/meta-$key" "$state/$key"
+    # "host" selects the runtime, not a gvx backend.
+    local rt=(-runtime gvx -backend "$backend")
+    if [[ $backend == host ]]; then rt=(-runtime host); fi
     "$bin" node -coordinator "$coord" -token "$token" -name "$name" \
-      -container "$ctr" -backend "$backend" -state-dir "$state/$key" \
+      -container "$ctr" "${rt[@]}" -state-dir "$state/$key" \
       -meta-dir "$state/meta-$key" \
       "${shares[@]}" >"$state/$key.log" 2>&1 &
     echo $! >"$state/$key.pid"

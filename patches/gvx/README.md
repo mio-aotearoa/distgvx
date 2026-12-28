@@ -10,8 +10,12 @@ patches/gvx/0002-short-name.patch
 
 The flake input `gvx` is the upstream source (`github:gfire-sigs/gvx`, not a
 flake). `packages.gvx-src` applies every `*.patch` in this directory in file
-name order. To build a patched `rungvx`, use `buildGoModule` on that source and
-set a real `vendorHash`.
+name order.
+
+The distgvx package is built against that patched source: the vendored gvx
+directory is replaced before the build, so `nix build .#distgvx` ships the
+patch. A plain `go build` in this repo uses the gvx module version, which
+ignores `projected_pid`; use `nix develop .#gvx` to get the patched path.
 
 Rules for a patch:
 
@@ -23,40 +27,50 @@ Rules for a patch:
 5. `git add` the patch file. Nix copies tracked files only, so a patch that is
    not added to git is never seen by the build.
 
-## Planned series
+## Series
 
-These are the changes that the current design needs but does not have yet. They
-are ordered by value.
+### 0001: project the cluster PID into the guest (`0001-project-cluster-pid.patch`)
 
-### 0001: project the cluster PID into the guest
-
-**Problem.** `getpid()` and `/proc` in a sandbox show the Sentry-local PID.
-`distgvx ps` shows the cluster PID. A process cannot see its own cluster PID
-with `getpid()`, only in `$DISTGVX_PID`.
+**Problem.** `getpid()` and `/proc` in a sandbox show the Sentry-local PID while
+`distgvx ps` shows the cluster PID.
 
 **Take from Sprite.** "Process identifiers in Sprite consist of a home machine
 identifier and an index of a process within that machine." A PID belongs to the
 cluster, not to the host.
 
-**Where to patch.**
+**How.** `exec.start` takes `projected_pid`. The sandbox reserves that number in
+the root PID namespace (`PIDNamespace.ReserveTID`) and `allocateTID` hands it
+out, so the number is the real thread group ID. Every kernel interface then
+agrees: `getpid`, `getppid`, `/proc/<pid>`, `kill`, `wait4`.
 
-* `pkg/sentry/kernel/thread_group.go` — the thread group id is the guest PID.
-* `pkg/sentry/kernel/pid_namespace.go` — allocate a *projected* id: keep the
-  internal id for the sentry, expose the projection to `getpid`, `getppid`,
-  `getsid`, `getpgid`, `kill`, `wait4` and `sched_*`.
-* `pkg/sentry/vfs/procfs` (the `/proc` implementation) — name process
-  directories by projected id, and translate an incoming directory name back.
-* `pkg/gvx/control/protocol.go` — add `ProcessInfo.ClusterPID` and an
-  `exec.start` option `ClusterPID`, so the node agent sets the projection at
-  spawn time.
+Files:
 
-**Acceptance.** A process started with `ClusterPID=1004` sees `getpid() == 1004`
-and its own `/proc/1004`; `kill -0 1004` from another process in the same
-sandbox succeeds. Cluster PIDs never appear on two nodes at once (the
-coordinator allocates them).
+* `pkg/sentry/kernel/threads.go` — `wantedTID` field, `ReserveTID`,
+  `ClearReservedTID`.
+* `pkg/sentry/kernel/task_start.go` — `allocateTID` uses the reservation when
+  the number is free.
+* `pkg/gvx/control/types.go` — `ExecStartRequest.ProjectedPID`.
+* `pkg/gvx/control_exec.go` — reserve before `CreateProcess`, under `pidMu`.
+* `pkg/gvx/sandbox.go` — the `pidMu` mutex.
 
-**Risk.** PID width is 32 bits in Linux ABI; the projection must fit. Use a
-sparse range (`>= 1000`), not a dense remap, so the value stays an `int32`.
+**Acceptance (checked live with `-backend=kvm`).** `echo $$` inside the guest
+prints the cluster PID, `/proc/$$` exists, `/proc` lists cluster PIDs,
+`kill -TERM $$` kills the process, and `distgvx ps` shows
+`NODE-PID == GPID`. A process that asks for a PID above `TasksLimit` (65536),
+or for one already in use, fails with a clear error.
+
+**Limit.** The projection is per sandbox. The node agent passes the cluster
+PID, so the numbers are unique cluster-wide, but the Sentry only knows the
+processes in its own sandbox.
+
+**Open.** This patch has no upstream unit test yet. Rule 3 above asks for one;
+add `pkg/sentry/kernel` coverage for `ReserveTID` and `allocateTID` when the
+reservation is taken or out of range. The live acceptance above is the current
+proof.
+
+## Planned
+
+These are the changes that the current design needs but does not have yet.
 
 ### 0002: a read-only `/distgvx` in the sandbox
 

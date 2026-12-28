@@ -13,7 +13,8 @@ keeps one process table, one PID space and one filesystem contract:
   `/nix` read-only, `/home` and `/workspace` read-write.
 * **One PID space.** The coordinator allocates a cluster PID for each process
   (`distgvx ps`, `distgvx kill`, `distgvx logs` all use it). The cluster PID is
-  also in `$DISTGVX_PID` inside the process.
+  the process PID inside its sandbox too: `getpid()`, `/proc`, `kill` and
+  `wait4` agree with it. `$DISTGVX_PID` also carries it.
 * **Containers are sandboxes, processes are the unit.** A container has its own
   image, rootfs, PID namespace and network namespace, so two containers on one
   machine are somewhat separated. `distgvx run -container NAME -- /bin/prog`
@@ -85,12 +86,14 @@ distgvx node -coordinator http://127.0.0.1:7777 -token devtoken -name n1
 
 # terminal 3 (a second, separate container on the same machine)
 distgvx node -coordinator http://127.0.0.1:7777 -token devtoken -name n1 \
-  -container extra -image ubuntu:24.04 -state-dir /var/tmp/distgvx-extra
+  -container extra -image ubuntu:24.04 -default-shares=false \
+  -state-dir /var/tmp/distgvx-extra -meta-dir /var/tmp/distgvx-meta-extra /nix:ro
 
 # terminal 4
 export DISTGVX_TOKEN=devtoken
 distgvx run -- /bin/sh -c 'echo "cluster pid $DISTGVX_PID on $DISTGVX_NODE/$DISTGVX_CONTAINER"'
 distgvx run -container extra -- /bin/sh -c 'echo "in the extra container"'
+printf 'hello\n' | distgvx run -i -- /bin/sh -c 'cat'
 distgvx ps
 distgvx nodes
 distgvx cluster
@@ -163,10 +166,10 @@ Why NFSv4.2 for both kinds of share:
 
 ## Limits (read this)
 
-* **The cluster PID is not `getpid()` inside the guest.** It is the control-plane
-  PID, `$DISTGVX_PID`, and the key for `distgvx ps/kill/logs`. The guest's
-  `/proc` still shows Sentry-local PIDs. The fix is a gvx Sentry patch
-  (`patches/gvx/README.md`, 0001).
+* **The cluster PID needs the patched gvx.** `nix build .#distgvx` includes
+  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID. A plain
+  `go build` uses the gvx module version and the guest keeps local PIDs;
+  `$DISTGVX_PID` still carries the cluster PID there.
 * One container per node agent. A machine that needs two containers starts two
   agents with different `-container`, `-state-dir` and `-meta-dir`. Shares and
   the image are fixed when the agent starts; a new share needs a restart.
@@ -176,7 +179,10 @@ Why NFSv4.2 for both kinds of share:
   process). A coordinator restart loses history; running processes keep running.
 * `distgvx node -runtime=host` runs processes directly on the host. It is for
   development on machines where gvx cannot run. It gives **no isolation**.
-* `distgvx run` sends stdout and stderr only. The guest process gets an empty
-  stdin, so interactive programs and pipes into a process do not work yet.
+* `distgvx run -i` sends stdin until EOF, up to 1 MiB, then closes it. There is
+  no live stream, so a TTY program cannot read after that input ends. Bigger
+  input belongs in a shared file.
+* stdout and stderr come from two channels. Bytes from one stream keep their
+  order, but a mix of both streams can appear in a different order in `logs`.
 * Not implemented yet: checkpoint/restore, live migration, a shared read-write
   rootfs overlay, multi-coordinator failover.

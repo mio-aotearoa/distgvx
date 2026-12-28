@@ -97,6 +97,18 @@ Order matters, because gvx applies an irreversible host lockdown inside
 After step 5 the agent opens no files. Logs are batched in memory and sent over
 HTTP; nothing is written to the node's disk.
 
+## 4a. Containers and stdin
+
+`run -i` reads the local stdin to EOF, at most 1 MiB, and sends it with the
+start request. The node writes it to the guest stdin channel and closes the
+channel, so the guest reads EOF when the input ends. Input bigger than 1 MiB
+belongs in a shared file.
+
+stdout and stderr are captured from two separate channels. Bytes from one
+stream keep their order, but when a program writes to both, `logs` can show
+the two streams in an order that differs from the program. Each record has a
+stream tag (`stdout`, `stderr`), so a reader can tell them apart.
+
 ## 5. Unified filesystem contract
 
 The contract is the **path**, not the bytes:
@@ -150,26 +162,32 @@ node for PID allocation, exactly the trade-off Sprite documented.
 * `-runtime=host` is not isolated at all. It exists for development and prints
   a warning in `distgvx nodes` only through the backend column.
 
-## 8. PID projection (the known gap)
+## 8. PID projection
 
-Today:
+The cluster PID is the process PID inside the sandbox too. This is patch 0001
+in `patches/gvx/`: `exec.start` takes a `projected_pid`, and the Sentry
+reserves that number in its root PID namespace before it creates the process.
+The number then *is* the thread group ID, so every kernel interface agrees:
 
-* `distgvx ps` shows `GPID` (cluster) and `NODE-PID` (guest).
-* Inside the guest, `getpid()` returns the Sentry PID; `$DISTGVX_PID` carries the
-  cluster PID.
+* `getpid()` and `getppid()` return the cluster PID.
+* `/proc/<cluster-pid>` exists, so `ps` inside the sandbox lists cluster PIDs.
+* `kill(<cluster-pid>)` and `wait4` use the cluster PID.
+* The coordinator keeps the same number, so `distgvx ps` shows
+  `NODE-PID == GPID`.
 
-Why: the PID namespace belongs to the Sentry, and one Sentry is per node. A
-cluster-wide `getpid()` needs the Sentry to translate IDs, which is a kernel
-change. MOSIX and Kerrighed got this because they were the kernel; gVisor lets
-us own the syscall table instead, which is cheaper than a kernel module.
+The patch is small because gVisor lets us own the allocator:
+`PIDNamespace.ReserveTID` sets the next ID and `allocateTID` hands it out. A
+mutex in the sandbox keeps the reservation with the same `CreateProcess` call.
+The reservation fails with `EINVAL` when the number is already in use in the
+sandbox or above `TasksLimit` (65536).
 
-The plan, with exact files and acceptance criteria, is
-`patches/gvx/README.md` 0001: a projected PID (`int32`, sparse range from 1000),
-used by `getpid`, `getppid`, `getsid`, `getpgid`, `kill`, `wait4`, and by `/proc`
-directory names, set at spawn through a new `exec.start` field.
+distgvx sends `projected_pid` as an extra JSON field on its own request type,
+so it also builds against unpatched gvx. In that case the guest keeps its
+local PIDs and `$DISTGVX_PID` is the only place to see the cluster PID.
 
-Until then, Sprite-style PID transparency is available at the control plane only.
-This is stated as a limit in the README, not hidden.
+The PID namespace belongs to the Sentry, so a cluster PID is only visible on
+its own node. `distgvx kill` and `distgvx logs` reach processes on other nodes
+through the coordinator.
 
 ## 9. Writable `/nix` (builders)
 
@@ -212,5 +230,6 @@ which does not exist. That is a gvx change, not a distgvx change.
 Checkpoint/restore and live migration (gvx supports both, but our writable
 shares are NFS and open-file state must survive the move), shared rootfs
 overlay, coordinator HA, per-process resource limits (one memory/CPU limit per
-sandbox), log persistence across coordinator restarts, and stdin: `distgvx run`
-passes stdout and stderr only, so a guest process starts with an empty stdin.
+sandbox), log persistence across coordinator restarts, a sandbox for RISC-V
+guests, and interactive stdin: `run -i` sends stdin until EOF (up to 1 MiB), but
+there is no live stream, so a TTY program cannot read after the input ends.

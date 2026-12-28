@@ -89,6 +89,9 @@ type StartRequest struct {
 	// Container restricts placement to containers with this name. Empty means
 	// any container.
 	Container string `json:"container,omitempty"`
+	// Stdin is written to the process stdin, then the stream is closed. It is
+	// bounded by the client; use a shared file for larger input.
+	Stdin []byte `json:"stdin,omitempty"`
 }
 
 // Job kinds. A node receives jobs from the coordinator's long poll.
@@ -107,6 +110,7 @@ type Job struct {
 	Env      []string `json:"env,omitempty"`
 	Dir      string   `json:"dir,omitempty"`
 	User     string   `json:"user,omitempty"`
+	Stdin    []byte   `json:"stdin,omitempty"`
 	Signal   string   `json:"signal,omitempty"`
 }
 

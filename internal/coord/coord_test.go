@@ -175,6 +175,26 @@ func TestStartAllocatesPIDsAndQueuesJob(t *testing.T) {
 	}
 }
 
+func TestStartForwardsStdin(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	input := []byte("hello stdin\n")
+	p, err := st.Start(api.StartRequest{Argv: []string{"/bin/cat"}, Stdin: input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0] = 'X'
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	job, err := st.WaitJob(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PID != p.PID || string(job.Stdin) != "hello stdin\n" {
+		t.Fatalf("job stdin = %q, want the original bytes", job.Stdin)
+	}
+}
+
 func TestStartRejectsEmptyArgv(t *testing.T) {
 	st := New("tok")
 	mustRegister(t, st, node("n1", "default"))

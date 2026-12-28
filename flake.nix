@@ -45,35 +45,56 @@
           names = builtins.attrNames (builtins.readDir dir);
         in
         map (name: dir + "/${name}") (builtins.filter (name: lib.hasSuffix ".patch" name) names);
-    in
-    {
-      packages = eachSystem (pkgs: rec {
-        distgvx = pkgs.buildGoModule {
-          pname = "distgvx";
-          version = "0.1.0";
-          src = self;
-          subPackages = [ "cmd/distgvx" ];
-          inherit vendorHash;
-          ldflags = [
-            "-s"
-            "-w"
-          ];
-          meta = {
-            description = "Coordinator, node agent and CLI for process-level distribution";
-            mainProgram = "distgvx";
-            license = pkgs.lib.licenses.asl20;
-          };
-        };
 
-        default = distgvx;
-
-        # gvx source with the local patch series applied. Build it with
-        # buildGoModule and a real vendorHash when a patch series exists.
-        gvx-src = pkgs.applyPatches {
+      # The gvx source that distgvx is built against: upstream plus patches/gvx.
+      gvxSrcFor =
+        pkgs:
+        pkgs.applyPatches {
           name = "gvx-patched-src";
           src = gvx;
           patches = gvxPatches pkgs;
         };
+
+      # distgvx, built against the patched gvx source. The vendor tree comes
+      # from the fixed-output derivation (one hash, upstream gvx), and the
+      # patched source replaces the vendored gvx directory before the build.
+      # This keeps the fixed-output derivation free of store references.
+      distgvxFor =
+        pkgs: extra:
+        pkgs.buildGoModule (
+          {
+            pname = "distgvx";
+            version = "0.1.0";
+            src = self;
+            inherit vendorHash;
+            preBuild = ''
+              chmod -R u+w vendor
+              rm -rf vendor/z.gfire.dev/gvx
+              cp -r --no-preserve=mode ${gvxSrcFor pkgs} vendor/z.gfire.dev/gvx
+            '';
+            meta = {
+              description = "Coordinator, node agent and CLI for process-level distribution";
+              mainProgram = "distgvx";
+              license = pkgs.lib.licenses.asl20;
+            };
+          }
+          // extra
+        );
+    in
+    {
+      packages = eachSystem (pkgs: rec {
+        distgvx = distgvxFor pkgs {
+          subPackages = [ "cmd/distgvx" ];
+          ldflags = [
+            "-s"
+            "-w"
+          ];
+        };
+
+        default = distgvx;
+
+        # gvx source with the local patch series applied.
+        gvx-src = gvxSrcFor pkgs;
 
         # RISC-V 64-bit cross build. gvx has no RISC-V guest backend, so this
         # binary runs processes with -runtime=host only. The coordinator and
@@ -164,11 +185,8 @@
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx;
 
         # `nix flake check` runs the Go unit tests.
-        go-tests = pkgs.buildGoModule {
+        go-tests = distgvxFor pkgs {
           pname = "distgvx-tests";
-          version = "0.1.0";
-          src = self;
-          inherit vendorHash;
           doCheck = false;
           buildPhase = ''
             runHook preBuild

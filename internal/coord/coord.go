@@ -176,12 +176,13 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 	ps := &procState{proc: p, logs: newLogBuf(maxLogBytes)}
 	s.procs[p.PID] = ps
 	s.enqueueLocked(st, api.Job{
-		Kind: api.JobExec,
-		PID:  p.PID,
-		Argv: p.Argv,
-		Env:  p.Env,
-		Dir:  p.Dir,
-		User: p.User,
+		Kind:  api.JobExec,
+		PID:   p.PID,
+		Argv:  p.Argv,
+		Env:   p.Env,
+		Dir:   p.Dir,
+		User:  p.User,
+		Stdin: append([]byte(nil), req.Stdin...),
 	})
 	// Return the stored process, not the copy above: a full queue fails it at
 	// once, and the caller must see that state.

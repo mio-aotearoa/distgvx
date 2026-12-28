@@ -1,0 +1,166 @@
+diff -ruN gvxorig/pkg/gvx/control/types.go gvxpatch/pkg/gvx/control/types.go
+--- a/pkg/gvx/control/types.go	2026-12-28 17:10:53.538261819 +1100
++++ b/pkg/gvx/control/types.go	2026-12-28 17:00:09.640216339 +1100
+@@ -420,7 +420,11 @@
+ 	// "uid:gid", or "host" on Unix sandboxes with HostIdentity or perms=host).
+ 	User       string `json:"user,omitempty"`
+ 	Stdin      bool   `json:"stdin,omitempty"`
+-	TTY        bool   `json:"tty,omitempty"`
++	// ProjectedPID, when non-zero, is the identifier the new process must
++	// have inside the sandbox. distgvx sets it to the cluster PID, so
++	// getpid(), /proc entries, kill() and wait4() all use the cluster PID.
++	ProjectedPID int32 `json:"projected_pid,omitempty"`
++	TTY          bool  `json:"tty,omitempty"`
+ 	Rows       uint16 `json:"rows,omitempty"`
+ 	Cols       uint16 `json:"cols,omitempty"`
+ 	Detach     bool   `json:"detach,omitempty"`
+diff -ruN gvxorig/pkg/gvx/control_exec.go gvxpatch/pkg/gvx/control_exec.go
+--- a/pkg/gvx/control_exec.go	2026-12-28 17:10:53.539261815 +1100
++++ b/pkg/gvx/control_exec.go	2026-12-28 17:00:24.651171461 +1100
+@@ -392,7 +392,25 @@
+ 		TTY:                  procTTY,
+ 	}
+ 
++	// A projected PID becomes the real identifier in the PID namespace, so
++	// every kernel interface that reports a PID agrees with it. The lock
++	// keeps the reservation with this process creation.
++	if req.ProjectedPID > 0 {
++		s.pidMu.Lock()
++		if err := k.RootPIDNamespace().ReserveTID(req.ProjectedPID); err != nil {
++			s.pidMu.Unlock()
++			fdTable.DecRef(sctx)
++			releaseVFS()
++			execCancel()
++			runCleanup()
++			return control.NewErrorf(control.CodeInvalidArgument, "projected pid %d: %v", req.ProjectedPID, err)
++		}
++	}
+ 	tg, tid, err := k.CreateProcess(procArgs)
++	if req.ProjectedPID > 0 {
++		k.RootPIDNamespace().ClearReservedTID()
++		s.pidMu.Unlock()
++	}
+ 	fdTable.DecRef(sctx)
+ 	releaseVFS()
+ 	if err != nil {
+diff -ruN gvxorig/pkg/gvx/sandbox.go gvxpatch/pkg/gvx/sandbox.go
+--- a/pkg/gvx/sandbox.go	2026-12-28 17:10:53.530261848 +1100
++++ b/pkg/gvx/sandbox.go	2026-12-28 17:00:09.632216363 +1100
+@@ -141,6 +141,9 @@
+ 	controlSrv           *control.Server
+ 	controlDrain         <-chan struct{} // protected by mu
+ 	execMu               sync.Mutex
++	// pidMu serializes ReserveTID with CreateProcess, so a projected PID
++	// cannot go to another exec session.
++	pidMu                sync.Mutex
+ 	execReserved         int
+ 	execSessions         map[int32]*execSession
+ 	nextStdioMinor       atomic.Uint32
+diff -ruN gvxorig/pkg/sentry/kernel/task_start.go gvxpatch/pkg/sentry/kernel/task_start.go
+--- a/pkg/sentry/kernel/task_start.go	2026-12-28 17:10:53.600261598 +1100
++++ b/pkg/sentry/kernel/task_start.go	2026-12-28 16:59:42.564297289 +1100
+@@ -557,6 +557,25 @@
+ 		// terminated." - pid_namespaces(7)
+ 		return 0, linuxerr.ENOMEM
+ 	}
++	tidInUseAt := func(tid ThreadID) bool {
++		if _, ok := ns.tasks[tid]; ok {
++			return true
++		}
++		if _, ok := ns.processGroups[ProcessGroupID(tid)]; ok {
++			return true
++		}
++		if _, ok := ns.sessions[SessionID(tid)]; ok {
++			return true
++		}
++		return false
++	}
++	if wanted := ns.wantedTID; wanted != 0 {
++		ns.wantedTID = 0
++		if !tidInUseAt(wanted) {
++			ns.last = wanted
++			return wanted, nil
++		}
++	}
+ 	tid := ns.last
+ 	for {
+ 		// Next.
+@@ -566,20 +585,7 @@
+ 		}
+ 
+ 		// Is it available?
+-		tidInUse := func() bool {
+-			if _, ok := ns.tasks[tid]; ok {
+-				return true
+-			}
+-			if _, ok := ns.processGroups[ProcessGroupID(tid)]; ok {
+-				return true
+-			}
+-			if _, ok := ns.sessions[SessionID(tid)]; ok {
+-				return true
+-			}
+-			return false
+-		}()
+-
+-		if !tidInUse {
++		if !tidInUseAt(tid) {
+ 			ns.last = tid
+ 			return tid, nil
+ 		}
+diff -ruN gvxorig/pkg/sentry/kernel/threads.go gvxpatch/pkg/sentry/kernel/threads.go
+--- a/pkg/sentry/kernel/threads.go	2026-12-28 17:10:53.600261598 +1100
++++ b/pkg/sentry/kernel/threads.go	2026-12-28 17:00:51.905089979 +1100
+@@ -19,6 +19,7 @@
+ 
+ 	"z.gfire.dev/gvx/pkg/atomicbitops"
+ 	"z.gfire.dev/gvx/pkg/context"
++	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+ 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/nsfs"
+ 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+ 	"z.gfire.dev/gvx/pkg/sync"
+@@ -177,6 +178,12 @@
+ 	// last is the last ThreadID to be allocated in this namespace.
+ 	last ThreadID
+ 
++	// wantedTID, when non-zero, is the identifier that the next allocation
++	// in this namespace must use if it is free. gvx sets it to project a
++	// cluster PID into the sandbox, so getpid, /proc, kill and wait4 all see
++	// the same identifier. The next allocation clears it.
++	wantedTID ThreadID
++
+ 	// noInit indicates that initTID is reserved, so this namespace has no init
+ 	// process and never will. See ReserveInitTID.
+ 	noInit bool
+@@ -288,6 +295,32 @@
+ 	return pidns
+ }
+ 
++// ReserveTID asks the next ThreadID allocation in ns to use tid. The caller
++// must call CreateProcess before any other process creation happens in ns, or
++// the identifier can go to another process. gvx serializes this with a lock.
++func (ns *PIDNamespace) ReserveTID(tid int32) error {
++	if ThreadID(tid) <= initTID {
++		return linuxerr.EINVAL
++	}
++	if ThreadID(tid) > TasksLimit {
++		return linuxerr.EINVAL
++	}
++	ns.owner.mu.Lock()
++	defer ns.owner.mu.Unlock()
++	if _, ok := ns.tasks[ThreadID(tid)]; ok {
++		return linuxerr.EEXIST
++	}
++	ns.wantedTID = ThreadID(tid)
++	return nil
++}
++
++// ClearReservedTID drops a reservation that was not used.
++func (ns *PIDNamespace) ClearReservedTID() {
++	ns.owner.mu.Lock()
++	ns.wantedTID = 0
++	ns.owner.mu.Unlock()
++}
++
+ // ReserveInitTID marks initTID as used without assigning it to a task. ns then
+ // has no init process, so nothing in it can trigger the namespace-wide SIGKILL
+ // that init's exit sends (see pid_namespaces(7)). The first task added gets

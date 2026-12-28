@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,12 @@ type ExecSpec struct {
 	Env  []string
 	Dir  string
 	User string
+	// Stdin is written to the process stdin before it can read, then the
+	// stream gets EOF. Nil means an empty stdin.
+	Stdin []byte
+	// ProjectedPID is the cluster PID to show inside the sandbox. Zero means
+	// that the runtime keeps its own numbering. The host runtime ignores it.
+	ProjectedPID int32
 }
 
 // Sink receives output and the terminal status of one process.
@@ -72,6 +79,9 @@ func (r *hostRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int3
 	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
+	if len(spec.Stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(spec.Stdin)
+	}
 	outpipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, err

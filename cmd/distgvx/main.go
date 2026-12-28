@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -26,6 +27,10 @@ import (
 )
 
 const version = "0.1.0"
+
+// maxStdinBytes bounds the input that `run -i` captures. It stays below the
+// coordinator request limit, and a bigger input belongs in a shared file.
+const maxStdinBytes = 1 << 20
 
 // globals are the flags shared by every subcommand.
 type globals struct {
@@ -310,6 +315,7 @@ func cmdRun(args []string) int {
 	container := fs.String("container", "", "place in a container with this name")
 	dir := fs.String("dir", "", "working directory in the guest")
 	user := fs.String("user", "", "guest user")
+	stdin := fs.Bool("i", false, "send this command's stdin to the process (up to 1 MiB)")
 	detach := fs.Bool("detach", false, "print the cluster PID and return")
 	var envv repeated
 	fs.Var(&envv, "env", "KEY=VALUE (repeatable)")
@@ -329,6 +335,18 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "distgvx run:", err)
 		return 1
 	}
+	var input []byte
+	if *stdin {
+		input, err = io.ReadAll(io.LimitReader(os.Stdin, maxStdinBytes+1))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "distgvx run: read stdin:", err)
+			return 1
+		}
+		if len(input) > maxStdinBytes {
+			fmt.Fprintf(os.Stderr, "distgvx run: stdin is larger than %d bytes; put it in a shared file instead\n", maxStdinBytes)
+			return 2
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	p, err := c.Start(ctx, api.StartRequest{
@@ -338,6 +356,7 @@ func cmdRun(args []string) int {
 		User:      *user,
 		Node:      *node,
 		Container: *container,
+		Stdin:     input,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "distgvx run:", err)
