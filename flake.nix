@@ -24,6 +24,7 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
 
       # One hash: the vendor tree does not depend on the target architecture.
@@ -68,9 +69,24 @@
             src = self;
             inherit vendorHash;
             preBuild = ''
-              chmod -R u+w vendor
-              rm -rf vendor/z.gfire.dev/gvx
-              cp -r --no-preserve=mode ${gvxSrcFor pkgs} vendor/z.gfire.dev/gvx
+              # The vendor fetch derivation inherits preBuild but has no vendor
+              # directory yet; only patch the vendor tree in the real build.
+              if [ -d vendor ]; then
+                chmod -R u+w vendor
+                rm -rf vendor/z.gfire.dev/gvx
+                cp -r --no-preserve=mode ${gvxSrcFor pkgs} vendor/z.gfire.dev/gvx
+              fi
+            '';
+            # The macOS hvf backend needs the Hypervisor.framework entitlement.
+            # gvx can self-sign a temporary copy, but signing the installed
+            # binary avoids the re-exec and the extra copy.
+            nativeBuildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.darwin.sigtool;
+            postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              if [ -e $out/bin/distgvx ]; then
+                codesign --force --sign - \
+                  --entitlements ${gvxSrcFor pkgs}/entitlements.plist \
+                  $out/bin/distgvx
+              fi
             '';
             meta = {
               description = "Coordinator, node agent and CLI for process-level distribution";
@@ -82,48 +98,53 @@
         );
     in
     {
-      packages = eachSystem (pkgs: rec {
-        distgvx = distgvxFor pkgs {
-          subPackages = [ "cmd/distgvx" ];
-          ldflags = [
-            "-s"
-            "-w"
-          ];
-        };
-
-        default = distgvx;
-
-        # gvx source with the local patch series applied.
-        gvx-src = gvxSrcFor pkgs;
-
-        # RISC-V 64-bit cross build. gvx has no RISC-V guest backend, so this
-        # binary runs processes with -runtime=host only. The coordinator and
-        # the CLI are complete. There is no 32-bit RISC-V target: Go has no
-        # linux/riscv32 port at all.
-        distgvx-riscv64 =
-          (pkgs.pkgsCross.riscv64.buildGoModule {
-            pname = "distgvx";
-            version = "0.1.0";
-            src = self;
+      packages = eachSystem (
+        pkgs:
+        rec {
+          distgvx = distgvxFor pkgs {
             subPackages = [ "cmd/distgvx" ];
-            inherit vendorHash;
             ldflags = [
               "-s"
               "-w"
             ];
-            meta = {
-              description = "distgvx for riscv64 (host runtime only)";
-              mainProgram = "distgvx";
-              license = pkgs.lib.licenses.asl20;
-            };
-          }).overrideAttrs
-            (old: {
-              # gvx is excluded on riscv64, so the binary is pure Go.
-              env = (old.env or { }) // {
-                CGO_ENABLED = "0";
+          };
+
+          default = distgvx;
+
+          # gvx source with the local patch series applied.
+          gvx-src = gvxSrcFor pkgs;
+
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # RISC-V 64-bit cross build. gvx has no RISC-V guest backend, so this
+          # binary runs processes with -runtime=host only. The coordinator and
+          # the CLI are complete. There is no 32-bit RISC-V target: Go has no
+          # linux/riscv32 port at all.
+          distgvx-riscv64 =
+            (pkgs.pkgsCross.riscv64.buildGoModule {
+              pname = "distgvx";
+              version = "0.1.0";
+              src = self;
+              subPackages = [ "cmd/distgvx" ];
+              inherit vendorHash;
+              ldflags = [
+                "-s"
+                "-w"
+              ];
+              meta = {
+                description = "distgvx for riscv64 (host runtime only)";
+                mainProgram = "distgvx";
+                license = pkgs.lib.licenses.asl20;
               };
-            });
-      });
+            }).overrideAttrs
+              (old: {
+                # gvx is excluded on riscv64, so the binary is pure Go.
+                env = (old.env or { }) // {
+                  CGO_ENABLED = "0";
+                };
+              });
+        }
+      );
 
       devShells = eachSystem (pkgs: {
         default = pkgs.mkShell {
@@ -181,44 +202,24 @@
       nixosModules.default = import ./nix/module.nix { distgvxFlake = self; };
       nixosModules.distgvx = self.nixosModules.default;
 
-      checks = eachSystem (pkgs: {
-        package = self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx;
+      darwinModules.default = import ./nix/darwin-module.nix { distgvxFlake = self; };
+      darwinModules.distgvx = self.darwinModules.default;
 
-        # `nix flake check` runs the Go unit tests.
-        go-tests = distgvxFor pkgs {
-          pname = "distgvx-tests";
-          doCheck = false;
-          buildPhase = ''
-            runHook preBuild
-            go test ./...
-            runHook postBuild
-          '';
-          installPhase = ''
-            mkdir -p $out
-            touch $out/ok
-          '';
-        };
+      checks = eachSystem (
+        pkgs:
+        {
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.distgvx;
 
-        # The unit tests that come with patches/gvx. `go test ./...` for
-        # distgvx never builds them, because gvx is vendored and its tests are
-        # dropped. Run the patched gvx tests here, so `nix flake check` covers
-        # the patch series. Only the tests of the touched code run: the rest
-        # of the suite needs /dev/kvm or root.
-        gvx-tests =
-          let
-            src = gvxSrcFor pkgs;
-          in
-          pkgs.buildGoModule {
-            pname = "gvx-tests";
-            version = "0.0.0";
-            inherit src;
-            vendorHash = "sha256-nxT+RIwuSs6rMt3sSfdpelAdO7M7SPhGUjHS9im4R60=";
+          # `nix flake check` runs the Go unit tests.
+          go-tests = distgvxFor pkgs {
+            pname = "distgvx-tests";
             doCheck = false;
+            # The tests use httptest on localhost; the macOS sandbox denies a
+            # loopback bind unless the build opts in.
+            __darwinAllowLocalNetworking = true;
             buildPhase = ''
               runHook preBuild
-              go test -count=1 -v \
-                -run 'Test(ReserveTID|AllocateTID|ClearReservedTID|SequencedOutput|StreamOutWriter|InterpreterLoadOffset)' \
-                ./pkg/gvx/ ./pkg/sentry/kernel/ ./pkg/sentry/loader/
+              go test ./...
               runHook postBuild
             '';
             installPhase = ''
@@ -226,6 +227,36 @@
               touch $out/ok
             '';
           };
-      });
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # The unit tests that come with patches/gvx. `go test ./...` for
+          # distgvx never builds them, because gvx is vendored and its tests are
+          # dropped. Run the patched gvx tests here, so `nix flake check` covers
+          # the patch series. Only the tests of the touched code run: the rest
+          # of the suite needs /dev/kvm or root.
+          gvx-tests =
+            let
+              src = gvxSrcFor pkgs;
+            in
+            pkgs.buildGoModule {
+              pname = "gvx-tests";
+              version = "0.0.0";
+              inherit src;
+              vendorHash = "sha256-nxT+RIwuSs6rMt3sSfdpelAdO7M7SPhGUjHS9im4R60=";
+              doCheck = false;
+              buildPhase = ''
+                runHook preBuild
+                go test -count=1 -v \
+                  -run 'Test(ReserveTID|AllocateTID|ClearReservedTID|SequencedOutput|StreamOutWriter|InterpreterLoadOffset)' \
+                  ./pkg/gvx/ ./pkg/sentry/kernel/ ./pkg/sentry/loader/
+                runHook postBuild
+              '';
+              installPhase = ''
+                mkdir -p $out
+                touch $out/ok
+              '';
+            };
+        }
+      );
     };
 }

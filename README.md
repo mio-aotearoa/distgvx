@@ -47,12 +47,54 @@ go test ./...                # this does not run the gvx patch tests
 
 | Host | Coordinator and CLI | gvx sandbox | How to run a node |
 | --- | --- | --- | --- |
-| x86-64 (amd64) | yes | yes | `distgvx node` |
-| arm64 | yes | yes | `distgvx node` |
-| riscv64 | yes | no | `distgvx node -runtime=host` |
+| x86-64 Linux (amd64) | yes | yes (kvm, systrap) | `distgvx node` |
+| arm64 Linux | yes | yes (kvm, systrap) | `distgvx node` |
+| Apple Silicon macOS (arm64) | yes | yes (hvf) | `distgvx node` |
+| riscv64 Linux | yes | no | `distgvx node -runtime=host` |
 | riscv32 | no | no | not possible: Go has no Linux/riscv32 port |
 
-For riscv64, build the cross package:
+### macOS (Apple Silicon)
+
+gvx supports macOS arm64 through Apple Hypervisor.framework (`hvf`). Intel
+Macs are not supported for the sandbox; they can use `-runtime=host` without
+isolation. The Nix package signs the binary with the hypervisor entitlement.
+A plain `go build` works too: gvx signs a temporary copy of itself on first
+start when the binary has no entitlement.
+
+```sh
+nix build .#distgvx          # ./result/bin/distgvx, signed for hvf
+./scripts/dev-cluster.sh up  # auto backend selects hvf
+```
+
+If the image pull fails because a Docker credential helper is broken (for
+example the Docker app is not running), the node retries the pull without
+credentials for anonymous images.
+
+With nix-darwin, import the flake module:
+
+```nix
+{
+  inputs.distgvx.url = "github:gfire-sigs/distgvx";
+  # ...
+  modules = [
+    inputs.distgvx.darwinModules.default
+    {
+      services.distgvx = {
+        enable = true;
+        role = "node";
+        coordinatorUrl = "http://head:7777";
+        tokenFile = "/var/db/distgvx/token";
+        node.shares = [ "/nix:ro" ];   # /nix is the local Nix store on macOS
+      };
+    }
+  ];
+}
+```
+
+The module installs launchd daemons `distgvx-coordinator` and `distgvx-node`
+and can mount NFS shares with `mount_nfs` at activation time.
+
+For riscv64, build the cross package (Linux only):
 
 ```sh
 nix build .#distgvx-riscv64
@@ -171,6 +213,7 @@ Why NFSv4.2 for both kinds of share:
 | `internal/agent/runtime.go` | gvx sandbox runtime (default) and host runtime (dev only) |
 | `internal/api` | wire types |
 | `nix/module.nix` | NixOS module: services, NFS mounts, `/nix` read-only share |
+| `nix/darwin-module.nix` | nix-darwin module: launchd services, NFS mounts for macOS |
 | `patches/gvx/` | patch series on top of gvx (see `patches/gvx/README.md`) |
 | `docs/RESEARCH.md` | literature review and design decisions |
 | `docs/ARCHITECTURE.md` | component design, limits, and the PID projection plan |

@@ -1,7 +1,7 @@
-// gvx supports guests only on amd64 and arm64, so the sandbox runtime is built
-// only for those Linux hosts. Other Linux architectures get the stub in
-// runtime_nogvx.go and can still use -runtime=host.
-//go:build linux && (amd64 || arm64)
+// gvx supports guests on Linux (amd64, arm64) and on Apple Silicon macOS
+// (arm64, with hvf). Other hosts get the stub in runtime_nogvx.go and can still
+// use -runtime=host.
+//go:build (linux && (amd64 || arm64)) || (darwin && arm64)
 
 package agent
 
@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -55,20 +56,6 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		return nil, err
 	}
 
-	// The control endpoint, its token and the layer cache must exist before the
-	// lockdown, because the lockdown is irreversible and process-wide.
-	endpoint, err := control.Listen("tcp://127.0.0.1:0", control.ListenOptions{
-		TokenFile: filepath.Join(cfg.StateDir, "control.token"),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("control listener: %w", err)
-	}
-	rawToken, err := os.ReadFile(endpoint.TokenPath)
-	if err != nil {
-		return nil, fmt.Errorf("read control token: %w", err)
-	}
-	token := strings.TrimSpace(string(rawToken))
-
 	mounts := make([]gvx.Mount, 0, len(cfg.Shares))
 	for _, sh := range cfg.Shares {
 		m := gvx.Mount{
@@ -83,21 +70,54 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		mounts = append(mounts, m)
 	}
 
-	sb, backend, err := startSandbox(ctx, cfg, gvx.Config{
-		NetworkMode:     gvx.NetModeNAT,
-		OCIImage:        cfg.Image,
-		OCICacheDir:     filepath.Join(cfg.StateDir, "layers"),
-		Name:            cfg.Name,
-		Hostname:        cfg.Name,
-		Mounts:          mounts,
-		Argv:            cfg.HelperArgv,
-		WorkDir:         cfg.WorkDir,
-		ControlListener: endpoint.Listener,
-		ControlToken:    token,
-		Stdin:           nil,
-		Stdout:          io.Discard,
-		Stderr:          io.Discard,
-	})
+	gc := gvx.Config{
+		NetworkMode: gvx.NetModeNAT,
+		OCIImage:    cfg.Image,
+		OCICacheDir: filepath.Join(cfg.StateDir, "layers"),
+		Name:        cfg.Name,
+		Hostname:    cfg.Name,
+		Mounts:      mounts,
+		Argv:        cfg.HelperArgv,
+		WorkDir:     cfg.WorkDir,
+		Stdin:       nil,
+		Stdout:      io.Discard,
+		Stderr:      io.Discard,
+	}
+
+	// The control endpoint, its token and the layer cache must exist before the
+	// lockdown, because the lockdown is irreversible and process-wide. gvx
+	// closes the listener when New fails, so each attempt opens a new one.
+	startOnce := func() (*control.Endpoint, string, *gvx.Sandbox, string, error) {
+		endpoint, err := control.Listen("tcp://127.0.0.1:0", control.ListenOptions{
+			TokenFile: filepath.Join(cfg.StateDir, "control.token"),
+		})
+		if err != nil {
+			return nil, "", nil, "", fmt.Errorf("control listener: %w", err)
+		}
+		rawToken, err := os.ReadFile(endpoint.TokenPath)
+		if err != nil {
+			_ = endpoint.Listener.Close()
+			return nil, "", nil, "", fmt.Errorf("read control token: %w", err)
+		}
+		token := strings.TrimSpace(string(rawToken))
+		gc.ControlListener = endpoint.Listener
+		gc.ControlToken = token
+		sb, backend, err := startSandbox(ctx, cfg, gc)
+		return endpoint, token, sb, backend, err
+	}
+
+	endpoint, token, sb, backend, err := startOnce()
+	if err != nil && runtime.GOOS == "darwin" && strings.Contains(err.Error(), "credential helper") {
+		// A macOS Docker setup can name a credential helper that fails, for
+		// example when the Docker app is not running. Anonymous pulls do not
+		// need the helper, so retry with an empty Docker config directory.
+		dir := filepath.Join(cfg.StateDir, "docker-config")
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr == nil {
+			fmt.Fprintf(os.Stderr, "distgvx node: docker credential helper failed (%v); retrying without credentials\n", err)
+			_ = os.Setenv("DOCKER_CONFIG", dir)
+			endpoint, token, sb, backend, err = startOnce()
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("start sandbox: %w", err)
 	}
@@ -147,17 +167,6 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		r.sandbox = id
 	}
 	return r, nil
-}
-
-// backendOrder lists the sandbox backends to try for a -backend value. "auto"
-// tries KVM first and then systrap: KVM is faster and needs /dev/kvm, while
-// systrap needs no device. A named backend is the only choice.
-func backendOrder(name string) []string {
-	switch name {
-	case "", "auto":
-		return []string{"kvm", "systrap"}
-	}
-	return []string{name}
 }
 
 // startSandbox opens the sandbox with the first backend that works. gvx opens

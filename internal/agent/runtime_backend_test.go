@@ -1,14 +1,22 @@
 package agent
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestBackendOrder(t *testing.T) {
+	auto := []string{"kvm", "systrap"}
+	if runtime.GOOS == "darwin" {
+		auto = []string{"hvf"}
+	}
 	cases := []struct {
 		name string
 		want []string
 	}{
-		{"", []string{"kvm", "systrap"}},
-		{"auto", []string{"kvm", "systrap"}},
+		{"", auto},
+		{"auto", auto},
+		{"hvf", []string{"hvf"}},
 		{"kvm", []string{"kvm"}},
 		{"systrap", []string{"systrap"}},
 	}
