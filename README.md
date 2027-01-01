@@ -168,6 +168,7 @@ Coordinator (`head`):
     enable = true;
     role = "coordinator";
     listen = "0.0.0.0:7777";
+    openFirewall = true;              # plain HTTP: only on a trusted network
     token = "change-me";
     nfsServer.enable = true;          # exports /nix ro, /srv/home rw, /srv/workspace rw
   };
@@ -221,7 +222,7 @@ Why NFSv4.2 for both kinds of share:
 ## Limits (read this)
 
 * **The cluster PID needs the patched gvx.** `nix build .#distgvx` includes
-  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID.   A plain `go build` uses the gvx module version and the guest keeps local PIDs;
+  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID. A plain `go build` uses the gvx module version and the guest keeps local PIDs;
   `$DISTGVX_PID` still carries the cluster PID there. Patch `0002` also orders
   `logs`: without it, stdout and stderr can interleave out of order.
 * One container per node agent. A machine that needs two containers starts two
@@ -230,7 +231,11 @@ Why NFSv4.2 for both kinds of share:
   Containers share the host filesystem mounts but not the rootfs, the PID
   namespace or the network namespace. Each agent has its own `-max-procs`.
 * The coordinator keeps the process table and logs in memory (1 MiB log ring per
-  process). A coordinator restart loses history; running processes keep running.
+  process), and only the last 1024 finished processes. A coordinator restart
+  loses the table; running processes keep running and the nodes register again,
+  but `ps`, `kill` and `logs` no longer know the old PIDs.
+* A cluster PID above 65536, the gVisor task limit, is not the PID inside the
+  sandbox: the guest then has a local PID. Use `$DISTGVX_PID` there.
 * `distgvx node -runtime=host` runs processes directly on the host. It is for
   development on machines where gvx cannot run. It gives **no isolation**.
 * `distgvx run -i` sends stdin until EOF, up to 1 MiB, then closes it. There is

@@ -201,3 +201,49 @@ func TestDefaultContainerNameUsed(t *testing.T) {
 		t.Fatalf("default container = %q", api.DefaultContainer)
 	}
 }
+
+func TestHostRuntimeSignalsOnlyItsChildren(t *testing.T) {
+	rt := NewHostRuntime()
+	defer rt.Close()
+	// kill(0) would signal the process group of the agent.
+	for _, pid := range []int32{0, -1, 1} {
+		if err := rt.Signal(pid, "SIGCONT"); err == nil {
+			t.Errorf("signal to pid %d was accepted", pid)
+		}
+	}
+}
+
+func TestSignalNumberMustBeANumber(t *testing.T) {
+	if _, ok := signalByName("9abc"); ok {
+		t.Error("9abc was accepted as a signal")
+	}
+}
+
+func TestShareMetaDirs(t *testing.T) {
+	one := shareMetaDirs("/m", []api.Share{{Path: "/nix", Mode: "ro"}, {Path: "/home", Mode: "rw"}})
+	if len(one) != 1 || one["/home"] != "/m" {
+		t.Errorf("one share = %v, want /m itself", one)
+	}
+	two := shareMetaDirs("/m", []api.Share{{Path: "/a/b", Mode: "rw"}, {Path: "/a-b", Mode: "rw"}})
+	if len(two) != 2 || two["/a/b"] == two["/a-b"] {
+		t.Errorf("two shares = %v, want two directories", two)
+	}
+	for _, dir := range two {
+		if !strings.HasPrefix(dir, "/m/") || strings.Count(dir, "/") != 2 {
+			t.Errorf("directory %q is not directly in /m", dir)
+		}
+	}
+}
+
+func TestSandboxName(t *testing.T) {
+	for in, want := range map[string]string{
+		"n1-default":            "n1-default",
+		"my_box.lan-a b":        "my-box.lan-a-b",
+		"-x-y":                  "x-y",
+		strings.Repeat("a", 99): strings.Repeat("a", 64),
+	} {
+		if got := sandboxName(in); got != want {
+			t.Errorf("sandboxName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

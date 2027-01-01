@@ -61,7 +61,7 @@ State, all in one mutex-guarded struct (`internal/coord`):
 | State | Bounds |
 | --- | --- |
 | nodes | one entry per container: `name/container` key, backend, sandbox ID, image, shares, last heartbeat |
-| processes | argv, env, dir, user, node, container, guest PID, state, exit code or signal |
+| processes | argv, env, dir, user, node, container, guest PID, state, exit code or signal; the last 1024 finished ones are kept |
 | logs | 1 MiB ring per process, records tagged stdout, stderr or system |
 | jobs | one buffered channel per node (128), plus one long poll |
 
@@ -72,7 +72,12 @@ Rules:
 * A container older than 20 s without a heartbeat is not a placement candidate.
 * A signal is a job: the coordinator queues it for the node that owns the
   process, and the node delivers it with `proc.signal` (guest PID) — the host
-  never signals a guest.
+  never signals a guest. A signal for a process that has not started yet waits
+  on the node and is delivered after the start.
+* Placement load is the larger of the last heartbeat count and the unfinished
+  processes in the table, so a burst of starts spreads out at once.
+* The first terminal state of a process is final. Late or repeated reports do
+  not change it.
 * Every request except `/healthz` needs `X-Distgvx-Token`.
 
 ## 4. Node agent
@@ -92,7 +97,10 @@ Order matters, because gvx applies an irreversible host lockdown inside
    endpoint with the token from memory. Each agent process makes exactly one
    sandbox, because the lockdown is process-wide and irreversible.
 7. Register, heartbeat every 5 s, long poll for jobs, run each job with a
-   concurrency limit (`-max-procs`).
+   concurrency limit (`-max-procs`). A process over the limit stays `pending`.
+
+If the sandbox stops, the agent exits with an error, so the service manager can
+start a new one.
 
 After step 5 the agent opens no files. Logs are batched in memory and sent over
 HTTP; nothing is written to the node's disk.
@@ -111,7 +119,8 @@ reach the agent in any order. gvx patch `0002` fixes this: `exec.start` takes
 number that counts both streams (`gvx.SequencedOutputFrame`). The agent sorts
 the records by that number before it sends them (`internal/agent/output_seq.go`,
 `logSink.LogSeq`). A missing number waits `reorderWait` (250 ms) and is then
-skipped, so one lost record cannot hold the rest.
+skipped, so one lost record cannot hold the rest. If the record still arrives
+after that, it is sent late, out of order, and not dropped.
 
 The stream tag stays: each record is still `stdout` or `stderr`. An unpatched
 gvx sends plain bytes, and the agent then passes them on unchanged, so the order
@@ -130,8 +139,11 @@ The contract is the **path**, not the bytes:
 
 Read-write binds need a writable metadata directory for gvx hostfs
 (`.gvx_meta`, `.gvx_meta.lock`). The agent passes `-meta-dir`; the NixOS module
-creates it. A read-write share whose parent is not writable by the agent user is
-refused, because hostfs would fail at mount time.
+creates it. gvx refuses two shares with one metadata directory, so with several
+read-write shares each one gets a subdirectory of `-meta-dir`, named after its
+path; a single share uses `-meta-dir` itself. A read-write share whose parent is
+not writable by the agent user is refused, because hostfs would fail at mount
+time.
 
 The choice of NFSv4.2, and the rejected alternatives, are in
 `docs/RESEARCH.md` Section 7. Consistency rules we rely on:
@@ -148,10 +160,11 @@ The choice of NFSv4.2, and the rejected alternatives, are in
 | Failure | Behaviour |
 | --- | --- |
 | Node dies | Its processes are gone. After the 20 s heartbeat window the coordinator stops placing on the node, fails its `running` and `pending` processes with an error, and drops jobs still queued for it. Cluster PIDs are not reused, so `ps` is unambiguous. |
-| Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. |
+| Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. The nodes see that they are unknown, register again and report their highest PID, and new PIDs start above it. Output and exit reports of the old processes are refused. A process that starts before every node is back can get a PID that an old process on a missing node still has. |
 | Node misses a job (queue full) | The queue is bounded so one slow node cannot stall the coordinator. The process is failed at once with `node queue is full`. |
 | Client disconnects | The process keeps running. `distgvx logs -f PID` reattaches from index 0. |
-| Container (agent) exits | Its processes are gone. The coordinator fails them after the heartbeat window. Start the agent again with the same `-name` and `-container`. |
+| Container (agent) exits | Its processes are gone. The coordinator fails them after the heartbeat window, or as soon as a new agent registers with the same `-name` and `-container`. Jobs that were still queued go to the new agent. |
+| Coordinator unreachable for a short time | The node repeats an exit report for about a minute. Output that it could not send is lost. |
 
 Residual dependency on the coordinator is deliberate and visible: it is the home
 node for PID allocation, exactly the trade-off Sprite documented.
@@ -200,7 +213,14 @@ The patch is small because gVisor lets us own the allocator:
 `PIDNamespace.ReserveTID` sets the next ID and `allocateTID` hands it out. A
 mutex in the sandbox keeps the reservation with the same `CreateProcess` call.
 The reservation fails with `EINVAL` when the number is already in use in the
-sandbox or above `TasksLimit` (65536).
+sandbox or above `TasksLimit` (65536). The coordinator never reuses a PID, so
+after about 64500 processes the agent stops asking for a projected PID and the
+guest keeps its local one.
+
+Ordinary forks in the guest count from low numbers and not from the last
+projected PID, so they stay out of the way of the next cluster PID. After many
+forks one can still hold it. The agent then starts the process with a local PID
+instead of failing it, and `$DISTGVX_PID` still has the cluster PID.
 
 distgvx sends `projected_pid` as an extra JSON field on its own request type,
 so it also builds against unpatched gvx. In that case the guest keeps its

@@ -130,8 +130,8 @@ diff -ruN a/pkg/sentry/kernel/projected_pid_test.go b/pkg/sentry/kernel/projecte
 +	if err != nil {
 +		t.Fatalf("second allocateTID() = %v", err)
 +	}
-+	if tid == 4242 {
-+		t.Errorf("the reserved TID 4242 was handed out twice")
++	if tid >= 4242 {
++		t.Errorf("allocateTID() after the reservation = %d, want a number below 4242", tid)
 +	}
 +}
 +
@@ -176,7 +176,7 @@ diff -ruN a/pkg/sentry/kernel/projected_pid_test.go b/pkg/sentry/kernel/projecte
 diff -ruN a/pkg/sentry/kernel/task_start.go b/pkg/sentry/kernel/task_start.go
 --- a/pkg/sentry/kernel/task_start.go	2026-12-28 18:55:38.718751966 +1100
 +++ b/pkg/sentry/kernel/task_start.go	2026-12-28 18:55:38.841751523 +1100
-@@ -557,6 +557,25 @@
+@@ -557,6 +557,27 @@
  		// terminated." - pid_namespaces(7)
  		return 0, linuxerr.ENOMEM
  	}
@@ -195,14 +195,16 @@ diff -ruN a/pkg/sentry/kernel/task_start.go b/pkg/sentry/kernel/task_start.go
 +	if wanted := ns.wantedTID; wanted != 0 {
 +		ns.wantedTID = 0
 +		if !tidInUseAt(wanted) {
-+			ns.last = wanted
++			// Leave ns.last alone. The caller counts its reservations up
++			// by one, so if the next fork continued from here, it would
++			// take the number of the next reservation.
 +			return wanted, nil
 +		}
 +	}
  	tid := ns.last
  	for {
  		// Next.
-@@ -566,20 +585,7 @@
+@@ -566,20 +587,7 @@
  		}
  
  		// Is it available?

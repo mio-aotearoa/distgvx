@@ -9,12 +9,16 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
   cfg = config.services.distgvx;
   inherit (lib) types;
   system = pkgs.stdenv.hostPlatform.system;
+
+  # systemd expands % in Environment=.
+  tokenEnvironment.DISTGVX_TOKEN = lib.replaceStrings [ "%" ] [ "%%" ] cfg.token;
 
   nfsOptions =
     extra:
@@ -73,6 +77,16 @@ in
       description = "Coordinator listen address. Use 0.0.0.0:7777 for a cluster.";
     };
 
+    openFirewall = lib.mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Open the coordinator port of `listen` in the firewall. Nodes on other
+        machines need it. The API is plain HTTP with a shared token, so open it
+        only on a trusted network.
+      '';
+    };
+
     coordinatorUrl = lib.mkOption {
       type = types.str;
       default = "http://127.0.0.1:7777";
@@ -82,13 +96,21 @@ in
     token = lib.mkOption {
       type = types.str;
       default = "";
-      description = "Cluster token. Empty means the coordinator generates one into tokenFile.";
+      description = ''
+        Cluster token. Empty means the coordinator generates one into tokenFile.
+        A token set here is readable by every user in the Nix store; use
+        tokenFile to keep it secret.
+      '';
     };
 
     tokenFile = lib.mkOption {
       type = types.str;
       default = "/run/distgvx/token";
-      description = "File that holds the cluster token on this machine.";
+      description = ''
+        File that holds the cluster token on this machine. The coordinator uses
+        the token in it, or writes a new one when the file does not exist. /run
+        is empty after a boot, so use a path on disk for a permanent token.
+      '';
     };
 
     node = {
@@ -259,24 +281,30 @@ in
       enable = true;
       inherit (cfg.nfsServer) exports;
     };
-    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.role == "coordinator") [ 2049 ];
+    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.role == "coordinator") (
+      lib.optional cfg.nfsServer.enable 2049
+      ++ lib.optional cfg.openFirewall (lib.toInt (lib.last (lib.splitString ":" cfg.listen)))
+    );
 
     systemd.services.distgvx-coordinator = lib.mkIf (cfg.role == "coordinator") {
       description = "distgvx coordinator";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
+      # Not an argument: every local user can read those in /proc.
+      environment = lib.mkIf (cfg.token != "") tokenEnvironment;
       serviceConfig = {
-        ExecStart = lib.concatStringsSep " " (
-          [
-            "${cfg.package}/bin/distgvx"
-            "serve"
-            "-listen ${cfg.listen}"
-            "-token-file-out ${cfg.tokenFile}"
-          ]
-          ++ lib.optional (cfg.token != "") "-token ${cfg.token}"
-        );
+        ExecStart = utils.escapeSystemdExecArgs [
+          "${cfg.package}/bin/distgvx"
+          "serve"
+          "-listen"
+          cfg.listen
+          "-token-file-out"
+          cfg.tokenFile
+        ];
         RuntimeDirectory = "distgvx";
+        # Keep the generated token over a service restart.
+        RuntimeDirectoryPreserve = true;
         Restart = "on-failure";
         RestartSec = 2;
         DynamicUser = false;
@@ -292,25 +320,37 @@ in
       ];
       wants = [ "network-online.target" ];
       requires = [ "remote-fs.target" ];
+      environment = lib.mkIf (cfg.token != "") tokenEnvironment;
       serviceConfig = {
-        ExecStart = lib.concatStringsSep " " (
+        ExecStart = utils.escapeSystemdExecArgs (
           [
             "${cfg.package}/bin/distgvx"
             "node"
-            "-coordinator ${cfg.coordinatorUrl}"
-            "-token-file ${cfg.tokenFile}"
-            "-name ${cfg.node.name}"
-            "-container ${cfg.node.container}"
-            "-backend ${cfg.node.backend}"
-            "-image ${cfg.node.image}"
-            "-max-procs ${toString cfg.node.maxProcs}"
-            "-state-dir ${cfg.node.stateDir}"
-            "-meta-dir ${cfg.node.metaDir}"
+            "-coordinator"
+            cfg.coordinatorUrl
+            "-name"
+            cfg.node.name
+            "-container"
+            cfg.node.container
+            "-backend"
+            cfg.node.backend
+            "-image"
+            cfg.node.image
+            "-max-procs"
+            (toString cfg.node.maxProcs)
+            "-state-dir"
+            cfg.node.stateDir
+            "-meta-dir"
+            cfg.node.metaDir
             "-default-shares=false"
+          ]
+          # An explicit token wins over a file that may be left from before.
+          ++ lib.optionals (cfg.token == "") [
+            "-token-file"
+            cfg.tokenFile
           ]
           ++ cfg.node.shares
         );
-        Environment = lib.optional (cfg.token != "") "DISTGVX_TOKEN=${cfg.token}";
         StateDirectory = "distgvx";
         Restart = "always";
         RestartSec = 3;

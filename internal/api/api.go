@@ -4,8 +4,8 @@ package api
 
 import "time"
 
-// APIVersion changes when a field changes meaning. The coordinator refuses a
-// node or a client with a different major version.
+// APIVersion changes when a field changes meaning. /healthz and /v1/cluster
+// report it; nothing enforces a match.
 const APIVersion = 1
 
 // TokenHeader carries the cluster token on every request except /healthz.
@@ -39,6 +39,12 @@ type Node struct {
 	Running   int       `json:"running"`
 	Total     int       `json:"total"`
 	Healthy   bool      `json:"healthy"`
+	// Instance is a random value that an agent picks when it starts. It tells
+	// an agent that registers again from a new agent with the same name.
+	Instance string `json:"instance,omitempty"`
+	// LastPID is the highest cluster PID that the agent has run. A restarted
+	// coordinator allocates above it.
+	LastPID int32 `json:"last_pid,omitempty"`
 }
 
 // Process states. The coordinator moves a process through these states in

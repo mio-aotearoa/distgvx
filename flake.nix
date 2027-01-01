@@ -91,7 +91,7 @@
             meta = {
               description = "Coordinator, node agent and CLI for process-level distribution";
               mainProgram = "distgvx";
-              license = pkgs.lib.licenses.asl20;
+              license = pkgs.lib.licenses.mit;
             };
           }
           // extra
@@ -134,7 +134,7 @@
               meta = {
                 description = "distgvx for riscv64 (host runtime only)";
                 mainProgram = "distgvx";
-                license = pkgs.lib.licenses.asl20;
+                license = pkgs.lib.licenses.mit;
               };
             }).overrideAttrs
               (old: {

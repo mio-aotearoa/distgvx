@@ -32,6 +32,7 @@ type gvxRuntime struct {
 	cancel   context.CancelFunc
 	sandbox  string
 	backend  string
+	stopped  chan struct{} // closed when sb.Run returns
 	closeOne sync.Once
 }
 
@@ -56,6 +57,7 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		return nil, err
 	}
 
+	metaDirs := shareMetaDirs(cfg.MetaDir, cfg.Shares)
 	mounts := make([]gvx.Mount, 0, len(cfg.Shares))
 	for _, sh := range cfg.Shares {
 		m := gvx.Mount{
@@ -64,8 +66,11 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 			GuestPath: sh.Path,
 			ReadOnly:  sh.Mode == "ro",
 		}
-		if !m.ReadOnly {
-			m.MetaDir = cfg.MetaDir
+		if !m.ReadOnly && cfg.MetaDir != "" {
+			m.MetaDir = metaDirs[sh.Path]
+			if err := os.MkdirAll(m.MetaDir, 0o755); err != nil {
+				return nil, fmt.Errorf("metadata directory of share %s: %w", sh.Path, err)
+			}
 		}
 		mounts = append(mounts, m)
 	}
@@ -123,7 +128,7 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	r := &gvxRuntime{cfg: cfg, sb: sb, cancel: cancel, backend: backend}
+	r := &gvxRuntime{cfg: cfg, sb: sb, cancel: cancel, backend: backend, stopped: make(chan struct{})}
 
 	go func() {
 		if err := sb.ServeControl(runCtx); err != nil && !errors.Is(err, context.Canceled) {
@@ -131,7 +136,11 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		}
 	}()
 	go func() {
+		defer close(r.stopped)
 		code, err := sb.Run(runCtx)
+		if runCtx.Err() != nil {
+			return // Close stopped it
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "distgvx node: sandbox stopped: %v\n", err)
 		} else if code >= 128 {
@@ -159,6 +168,10 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 			cancel()
 			_ = sb.Close()
 			return nil, fmt.Errorf("connect sandbox control: %w", err)
+		case <-r.stopped:
+			cancel()
+			_ = sb.Close()
+			return nil, errors.New("the sandbox stopped at startup")
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -216,20 +229,36 @@ func (r *gvxRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int32
 		ProjectedPID:    spec.ProjectedPID,
 		SequencedOutput: true,
 	}
-	stream, err := r.client.OpenStream(ctx, control.MethodExecStart, req)
-	if err != nil {
-		return 0, err
+	stream, pid, err := r.openExec(ctx, req)
+	if err != nil && req.ProjectedPID != 0 && strings.Contains(err.Error(), "projected pid") {
+		// A fork in the guest already has this number. The process did not
+		// start, and it is better to run it with a local PID than not at all.
+		fmt.Fprintf(os.Stderr, "distgvx node: %v; using a local pid\n", err)
+		req.ProjectedPID = 0
+		stream, pid, err = r.openExec(ctx, req)
 	}
-	var started control.ExecStartResponse
-	if err := stream.WaitResponse(ctx, &started); err != nil {
-		stream.Close()
+	if err != nil {
 		return 0, err
 	}
 	go r.pump(stream, sink)
 	if len(spec.Stdin) > 0 {
 		go feedStdin(stream, spec.Stdin)
 	}
-	return started.PID, nil
+	return pid, nil
+}
+
+// openExec sends one exec request and waits until the process started.
+func (r *gvxRuntime) openExec(ctx context.Context, req execStartRequest) (*control.Stream, int32, error) {
+	stream, err := r.client.OpenStream(ctx, control.MethodExecStart, req)
+	if err != nil {
+		return nil, 0, err
+	}
+	var started control.ExecStartResponse
+	if err := stream.WaitResponse(ctx, &started); err != nil {
+		stream.Close()
+		return nil, 0, err
+	}
+	return stream, started.PID, nil
 }
 
 // feedStdin writes the captured input and then closes the channel, so the
@@ -315,6 +344,8 @@ func (r *gvxRuntime) Signal(guestPID int32, signal string) error {
 }
 
 func (r *gvxRuntime) Info() (string, string) { return r.sandbox, r.backend }
+
+func (r *gvxRuntime) Done() <-chan struct{} { return r.stopped }
 
 func (r *gvxRuntime) Close() error {
 	var err error

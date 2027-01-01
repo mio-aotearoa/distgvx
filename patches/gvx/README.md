@@ -56,6 +56,8 @@ Files:
   `ClearReservedTID`.
 * `pkg/sentry/kernel/task_start.go` — `allocateTID` uses the reservation when
   the number is free.
+  A reservation does not move the counter for ordinary forks. Otherwise a fork
+  after cluster PID 1001 gets 1002, and the next `exec.start` fails.
 * `pkg/gvx/control/types.go` — `ExecStartRequest.ProjectedPID`.
 * `pkg/gvx/control_exec.go` — reserve before `CreateProcess`, under `pidMu`.
 * `pkg/gvx/sandbox.go` — the `pidMu` mutex.
@@ -64,7 +66,8 @@ Files:
 prints the cluster PID, `/proc/$$` exists, `/proc` lists cluster PIDs,
 `kill -TERM $$` kills the process, and `distgvx ps` shows
 `NODE-PID == GPID`. A process that asks for a PID above `TasksLimit` (65536),
-or for one already in use, fails with a clear error.
+or for one already in use, fails with a clear error; the distgvx agent then
+starts it again with a local PID.
 
 **Limit.** The projection is per sandbox. The node agent passes the cluster
 PID, so the numbers are unique cluster-wide, but the Sentry only knows the

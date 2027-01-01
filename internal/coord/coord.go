@@ -17,6 +17,10 @@ const maxLogBytes = 1 << 20
 // coordinator stops placing new processes on it and fails its processes.
 const healthyWindow = 20 * time.Second
 
+// maxFinished is how many finished processes stay in the table. Each one can
+// hold a full log ring, so without a limit the coordinator grows for ever.
+const maxFinished = 1024
+
 // Store is the coordinator state: the node registry, the process table and the
 // log rings. One mutex guards all of it; the table is small and every operation
 // is short.
@@ -39,6 +43,8 @@ type nodeState struct {
 type procState struct {
 	proc api.Process
 	logs *logBuf
+	// delivered is true once a node took the exec job.
+	delivered bool
 }
 
 // New creates an empty store. token guards every request.
@@ -67,6 +73,11 @@ func NodeID(name, container string) string {
 // Register adds or refreshes a container. The key is derived from the node name
 // and the container name, so a restarting agent keeps its identity and its
 // running count resets.
+//
+// A new Instance under a known key is a new agent process with a new sandbox,
+// so every process that the old one took is gone and fails here. Jobs that are
+// still queued go to the new agent. The same Instance is a live agent that
+// registers again, for example after a coordinator restart.
 func (s *Store) Register(n api.Node) api.Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,7 +90,17 @@ func (s *Store) Register(n api.Node) api.Node {
 	id := NodeID(n.Name, n.Container)
 	n.ID = id
 	now := time.Now()
+	// After a coordinator restart the nodes still run processes with PIDs of
+	// the old table. Continue above them.
+	s.nextPID = max(s.nextPID, n.LastPID)
 	if st, ok := s.nodes[id]; ok {
+		if n.Instance != st.node.Instance {
+			for _, ps := range s.procs {
+				if ps.proc.NodeID == id && ps.delivered && !ps.proc.Done() {
+					s.failLocked(ps, now, fmt.Sprintf("node %s restarted; the sandbox died with it", n.Name))
+				}
+			}
+		}
 		n.StartedAt = st.node.StartedAt
 		n.LastSeen = now
 		n.Healthy = true
@@ -108,7 +129,7 @@ func (s *Store) Heartbeat(id string, hb api.Heartbeat) bool {
 	return true
 }
 
-// Nodes returns a snapshot of the registry, healthy nodes first.
+// Nodes returns a snapshot of the registry, sorted by ID.
 func (s *Store) Nodes() []api.Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,7 +139,7 @@ func (s *Store) Nodes() []api.Node {
 		n.Healthy = time.Since(n.LastSeen) <= healthyWindow
 		out = append(out, n)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
@@ -192,6 +213,10 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 // pickLocked chooses a container: an explicit node name or container ID wins,
 // otherwise the healthy container with the fewest running processes, round
 // robin on ties. An empty container name means "any container".
+//
+// The load is the larger of the last heartbeat count and the unfinished
+// processes in the table. The heartbeat alone is up to 5 s old, so a burst of
+// starts would all land on one container.
 func (s *Store) pickLocked(want, container string) (string, error) {
 	now := time.Now()
 	var candidates []string
@@ -208,13 +233,20 @@ func (s *Store) pickLocked(want, container string) (string, error) {
 		candidates = append(candidates, id)
 	}
 	if want != "" && len(candidates) == 0 {
-		if st, ok := s.nodes[want]; ok {
-			if now.Sub(st.node.LastSeen) > healthyWindow {
-				return "", fmt.Errorf("node %q is down", st.node.Name)
+		known, healthy := false, false
+		for id, st := range s.nodes {
+			if id == want || st.node.Name == want {
+				known = true
+				healthy = healthy || now.Sub(st.node.LastSeen) <= healthyWindow
 			}
-			return "", fmt.Errorf("node %q is not in container %q", want, container)
 		}
-		return "", fmt.Errorf("unknown node %q", want)
+		switch {
+		case !known:
+			return "", fmt.Errorf("unknown node %q", want)
+		case !healthy:
+			return "", fmt.Errorf("node %q is down", want)
+		}
+		return "", fmt.Errorf("node %q has no healthy container %q", want, container)
 	}
 	if len(candidates) == 0 {
 		if container != "" {
@@ -223,13 +255,21 @@ func (s *Store) pickLocked(want, container string) (string, error) {
 		return "", errNoNode
 	}
 	sort.Strings(candidates)
-	sort.SliceStable(candidates, func(i, j int) bool {
-		return s.nodes[candidates[i]].node.Running < s.nodes[candidates[j]].node.Running
-	})
-	best := s.nodes[candidates[0]].node.Running
+	live := make(map[string]int)
+	for _, ps := range s.procs {
+		if !ps.proc.Done() {
+			live[ps.proc.NodeID]++
+		}
+	}
+	best := -1
 	var ties []string
 	for _, id := range candidates {
-		if s.nodes[id].node.Running == best {
+		load := max(live[id], s.nodes[id].node.Running)
+		switch {
+		case best < 0 || load < best:
+			best = load
+			ties = []string{id}
+		case load == best:
 			ties = append(ties, id)
 		}
 	}
@@ -257,7 +297,8 @@ func (s *Store) enqueueLocked(st *nodeState, job api.Job) {
 
 // Reap fails processes that can never finish: processes placed on a node that
 // went down, because the sandbox died with the node. It also drops jobs that
-// are still queued for a node that is down. It is safe to call it often.
+// are still queued for a node that is down, and the oldest finished processes
+// above maxFinished. It is safe to call it often.
 func (s *Store) Reap() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -290,12 +331,32 @@ func (s *Store) Reap() {
 			}
 		}
 	}
+	s.pruneLocked()
+}
+
+// pruneLocked forgets the processes that finished first when more than
+// maxFinished are in the table. Their PIDs are not used again.
+func (s *Store) pruneLocked() {
+	var done []*procState
+	for _, ps := range s.procs {
+		if ps.proc.Done() {
+			done = append(done, ps)
+		}
+	}
+	if len(done) <= maxFinished {
+		return
+	}
+	sort.Slice(done, func(i, j int) bool { return done[i].proc.EndedAt.Before(*done[j].proc.EndedAt) })
+	for _, ps := range done[:len(done)-maxFinished] {
+		delete(s.procs, ps.proc.PID)
+	}
 }
 
 func (s *Store) failLocked(ps *procState, now time.Time, msg string) {
 	ps.proc.State = api.StateFailed
 	ps.proc.Error = msg
 	ps.proc.EndedAt = &now
+	ps.logs.finish()
 }
 
 // WaitJob blocks until a job is available for the node or ctx is done.
@@ -308,9 +369,39 @@ func (s *Store) WaitJob(ctx context.Context, nodeID string) (api.Job, error) {
 	}
 	select {
 	case job := <-st.jobs:
+		s.setDelivered(job)
 		return job, nil
 	case <-ctx.Done():
 		return api.Job{}, ctx.Err()
+	}
+}
+
+// Requeue puts back a job that WaitJob returned but that did not reach the
+// node, because the node's poll connection was already gone. A process that
+// failed in the meantime must not start any more, so its job is dropped.
+func (s *Store) Requeue(nodeID string, job api.Job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if job.Kind == api.JobExec {
+		ps, ok := s.procs[job.PID]
+		if !ok || ps.proc.Done() {
+			return
+		}
+		ps.delivered = false
+	}
+	if st, ok := s.nodes[nodeID]; ok {
+		s.enqueueLocked(st, job)
+	}
+}
+
+func (s *Store) setDelivered(job api.Job) {
+	if job.Kind != api.JobExec {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ps, ok := s.procs[job.PID]; ok {
+		ps.delivered = true
 	}
 }
 
@@ -341,7 +432,9 @@ func (s *Store) Signal(pid int32, sig string) error {
 	return nil
 }
 
-// Started records the guest PID of a process and moves it to running.
+// Started records the guest PID of a process and moves it to running. The
+// report of a short process can arrive after its exit report; the process then
+// keeps its terminal state.
 func (s *Store) Started(pid, guestPID int32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -350,17 +443,23 @@ func (s *Store) Started(pid, guestPID int32) bool {
 		return false
 	}
 	ps.proc.GuestPID = guestPID
-	ps.proc.State = api.StateRunning
+	if !ps.proc.Done() {
+		ps.proc.State = api.StateRunning
+	}
 	return true
 }
 
-// Exit records the terminal state of a process.
+// Exit records the terminal state of a process. The first terminal state wins,
+// so a repeated report changes nothing.
 func (s *Store) Exit(pid int32, rep api.ExitReport) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ps, ok := s.procs[pid]
 	if !ok {
 		return false
+	}
+	if ps.proc.Done() {
+		return true
 	}
 	now := time.Now()
 	if ps.proc.GuestPID == 0 {
@@ -378,6 +477,7 @@ func (s *Store) Exit(pid int32, rep api.ExitReport) bool {
 	default:
 		ps.proc.State = api.StateExited
 	}
+	ps.logs.finish()
 	return true
 }
 
@@ -405,18 +505,16 @@ func (s *Store) Logs(ctx context.Context, pid int32, from int, wait bool) (api.L
 	if !ok {
 		return api.LogPage{}, fmt.Errorf("unknown pid %d", pid)
 	}
-	if !wait {
-		recs, next := ps.logs.page(from)
-		return s.pageOf(ps, recs, from, next), nil
+	if wait {
+		ps.logs.wait(ctx, from)
 	}
-	recs, next := ps.logs.wait(ctx, from)
-	return s.pageOf(ps, recs, from, next), nil
-}
-
-func (s *Store) pageOf(ps *procState, recs []api.LogRecord, from, next int) api.LogPage {
+	// Read the state before the records. The other way round, output and the
+	// exit could both arrive in between, and a reader that stops at Done would
+	// miss that output.
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	p := ps.proc
+	s.mu.Unlock()
+	recs, from, next := ps.logs.page(from)
 	return api.LogPage{
 		Records:  recs,
 		From:     from,
@@ -426,7 +524,7 @@ func (s *Store) pageOf(ps *procState, recs []api.LogRecord, from, next int) api.
 		Signal:   p.Signal,
 		Error:    p.Error,
 		Done:     p.Done(),
-	}
+	}, nil
 }
 
 // Process returns one process by cluster PID.
@@ -479,6 +577,7 @@ type logBuf struct {
 	bytes  int
 	max    int
 	notify chan struct{}
+	done   bool // the process ended, so a reader must not wait for more
 }
 
 func newLogBuf(max int) *logBuf { return &logBuf{max: max} }
@@ -491,17 +590,32 @@ func (b *logBuf) add(recs []api.LogRecord) {
 	}
 	for b.bytes > b.max && len(b.recs) > 1 {
 		b.bytes -= len(b.recs[0].Data)
+		b.recs[0] = api.LogRecord{} // release the data; the array lives on
 		b.recs = b.recs[1:]
 		b.base++
 	}
+	b.wakeLocked()
+	b.mu.Unlock()
+}
+
+// finish wakes every waiting reader and keeps later ones from waiting.
+func (b *logBuf) finish() {
+	b.mu.Lock()
+	b.done = true
+	b.wakeLocked()
+	b.mu.Unlock()
+}
+
+func (b *logBuf) wakeLocked() {
 	if b.notify != nil {
 		close(b.notify)
 		b.notify = nil
 	}
-	b.mu.Unlock()
 }
 
-func (b *logBuf) page(from int) ([]api.LogRecord, int) {
+// page returns the records from index from on, the index of the first one and
+// the index after the last one. Records that left the ring are skipped.
+func (b *logBuf) page(from int) (recs []api.LogRecord, first, next int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if from < b.base {
@@ -511,35 +625,27 @@ func (b *logBuf) page(from int) ([]api.LogRecord, int) {
 		from = b.base + len(b.recs)
 	}
 	off := from - b.base
-	return append([]api.LogRecord(nil), b.recs[off:]...), b.base + len(b.recs)
+	return append([]api.LogRecord(nil), b.recs[off:]...), from, b.base + len(b.recs)
 }
 
-func (b *logBuf) wait(ctx context.Context, from int) ([]api.LogRecord, int) {
+// wait blocks until a record at or after from exists, the process ends, or ctx
+// is done.
+func (b *logBuf) wait(ctx context.Context, from int) {
 	for {
 		b.mu.Lock()
-		if from < b.base {
-			from = b.base
-		}
-		if from < b.base+len(b.recs) {
-			off := from - b.base
-			recs := append([]api.LogRecord(nil), b.recs[off:]...)
-			next := b.base + len(b.recs)
+		if b.done || from < b.base+len(b.recs) {
 			b.mu.Unlock()
-			return recs, next
+			return
+		}
+		if b.notify == nil {
+			b.notify = make(chan struct{})
 		}
 		ch := b.notify
-		if ch == nil {
-			ch = make(chan struct{})
-			b.notify = ch
-		}
 		b.mu.Unlock()
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			b.mu.Lock()
-			next := b.base + len(b.recs)
-			b.mu.Unlock()
-			return nil, next
+			return
 		}
 	}
 }

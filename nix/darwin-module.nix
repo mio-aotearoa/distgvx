@@ -37,7 +37,8 @@ let
       if ! /sbin/mount | grep -Fq ${lib.escapeShellArg " on ${mountpoint} "}; then
         mkdir -p ${lib.escapeShellArg mountpoint}
         /sbin/mount_nfs -o ${lib.escapeShellArg (lib.concatStringsSep "," options)} \
-          ${lib.escapeShellArg "${server}:${export}"} ${lib.escapeShellArg mountpoint}
+          ${lib.escapeShellArg "${server}:${export}"} ${lib.escapeShellArg mountpoint} \
+          || echo ${lib.escapeShellArg "warning: distgvx could not mount ${server}:${export} on ${mountpoint}"} >&2
       fi
     '';
 
@@ -98,7 +99,11 @@ in
     token = lib.mkOption {
       type = types.str;
       default = "";
-      description = "Cluster token. Empty means the coordinator generates one into tokenFile.";
+      description = ''
+        Cluster token. Empty means the coordinator generates one into tokenFile.
+        A token set here is readable by every user in the Nix store; use
+        tokenFile to keep it secret.
+      '';
     };
 
     tokenFile = lib.mkOption {
@@ -215,45 +220,38 @@ in
 
     environment.systemPackages = [ cfg.package ];
 
-    # Create state and metadata directories at activation.
-    system.activationScripts.distgvx.text = lib.mkIf cfg.enable ''
+    # Create the state and metadata directories and mount the NFS shares.
+    # nix-darwin runs only a fixed list of activation scripts and ignores other
+    # names, so this has to extend one of them. extraActivation runs before the
+    # launchd daemons start.
+    system.activationScripts.extraActivation.text = ''
       mkdir -p ${lib.escapeShellArg cfg.node.stateDir}
       mkdir -p ${lib.escapeShellArg cfg.node.metaDir}
       mkdir -p ${lib.escapeShellArg (builtins.dirOf cfg.tokenFile)}
-    '';
-
-    # Mount shared paths over NFS at activation when configured.
-    system.activationScripts.distgvx-shares = lib.mkIf cfg.enable {
-      text = (
-        lib.optionalString cfg.shares.nix.enable (mountShare {
-          inherit (cfg.shares.nix) server export mountpoint;
-          options = nfsOptions cfg.shares.nix.options;
-        })
-        + lib.concatMapStrings (
-          share:
-          mountShare {
-            inherit (share) server export mountpoint;
-            options = nfsOptions ([ "rw" ] ++ share.options);
-          }
-        ) cfg.shares.writable
-      );
-    };
+    ''
+    + lib.optionalString cfg.shares.nix.enable (mountShare {
+      inherit (cfg.shares.nix) server export mountpoint;
+      options = nfsOptions cfg.shares.nix.options;
+    })
+    + lib.concatMapStrings (
+      share:
+      mountShare {
+        inherit (share) server export mountpoint;
+        options = nfsOptions ([ "rw" ] ++ share.options);
+      }
+    ) cfg.shares.writable;
 
     launchd.daemons.distgvx-coordinator = lib.mkIf (cfg.role == "coordinator") {
-      command = lib.escapeShellArgs (
-        [
-          "${cfg.package}/bin/distgvx"
-          "serve"
-          "-listen"
-          cfg.listen
-          "-token-file-out"
-          cfg.tokenFile
-        ]
-        ++ lib.optionals (cfg.token != "") [
-          "-token"
-          cfg.token
-        ]
-      );
+      command = lib.escapeShellArgs ([
+        "${cfg.package}/bin/distgvx"
+        "serve"
+        "-listen"
+        cfg.listen
+        "-token-file-out"
+        cfg.tokenFile
+      ]);
+      # Not an argument: every local user can read those with ps.
+      environment = lib.mkIf (cfg.token != "") { DISTGVX_TOKEN = cfg.token; };
       serviceConfig = {
         RunAtLoad = true;
         KeepAlive = true;
@@ -286,20 +284,14 @@ in
           cfg.node.metaDir
           "-default-shares=false"
         ]
-        ++ (
-          if cfg.token != "" then
-            [
-              "-token"
-              cfg.token
-            ]
-          else
-            [
-              "-token-file"
-              cfg.tokenFile
-            ]
-        )
-        ++ map lib.escapeShellArg cfg.node.shares
+        # An explicit token wins over a file that may be left from before.
+        ++ lib.optionals (cfg.token == "") [
+          "-token-file"
+          cfg.tokenFile
+        ]
+        ++ cfg.node.shares
       );
+      environment = lib.mkIf (cfg.token != "") { DISTGVX_TOKEN = cfg.token; };
       serviceConfig = {
         RunAtLoad = true;
         KeepAlive = true;

@@ -550,7 +550,7 @@ func TestLogRingIsBounded(t *testing.T) {
 		t.Fatalf("base = %d, want 0", b.base)
 	}
 	b.add([]api.LogRecord{{Data: []byte("cccc")}})
-	recs, next := b.page(0)
+	recs, _, next := b.page(0)
 	if b.base != 1 || len(recs) != 2 || next != 3 {
 		t.Fatalf("after trim base=%d recs=%d next=%d", b.base, len(recs), next)
 	}
@@ -558,13 +558,13 @@ func TestLogRingIsBounded(t *testing.T) {
 		t.Errorf("oldest record = %q, want bbbb", recs[0].Data)
 	}
 	// A reader that fell behind starts at the oldest kept record.
-	recs, next = b.page(0)
+	recs, _, next = b.page(0)
 	if len(recs) != 2 || next != 3 {
 		t.Fatalf("page from a stale index = %+v", recs)
 	}
 	// One record larger than the ring is still kept.
 	b.add([]api.LogRecord{{Data: make([]byte, 50)}})
-	recs, _ = b.page(0)
+	recs, _, _ = b.page(0)
 	if len(recs) != 1 {
 		t.Fatalf("ring kept %d records, want the single oversized one", len(recs))
 	}
@@ -614,5 +614,167 @@ func TestWaitJobContext(t *testing.T) {
 	}
 	if _, err := st.WaitJob(context.Background(), "nope/default"); err == nil {
 		t.Fatal("wait job on an unknown node returned")
+	}
+}
+
+func startOne(t *testing.T, st *Store) api.Process {
+	t.Helper()
+	p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func takeJob(t *testing.T, st *Store, id string) api.Job {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	job, err := st.WaitJob(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
+func TestLateReportsKeepTheTerminalState(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	p := startOne(t, st)
+	st.Exit(p.PID, api.ExitReport{ExitCode: 3})
+	st.Started(p.PID, 42)
+	st.Exit(p.PID, api.ExitReport{ExitCode: 9})
+	got, _ := st.Process(p.PID)
+	if got.State != api.StateExited || got.ExitCode != 3 || got.GuestPID != 42 {
+		t.Fatalf("after late reports = %+v, want exited with 3", got)
+	}
+}
+
+func TestLogsWaitWakesOnExit(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	p := startOne(t, st)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	time.AfterFunc(20*time.Millisecond, func() { st.Exit(p.PID, api.ExitReport{ExitCode: 3}) })
+	// The first read wakes on the exit, the second one does not wait at all.
+	for range 2 {
+		page, err := st.Logs(ctx, p.PID, 0, true)
+		if err != nil || ctx.Err() != nil {
+			t.Fatalf("the read waited for its timeout (%v)", err)
+		}
+		if !page.Done || page.ExitCode != 3 {
+			t.Fatalf("page = %+v, want done with 3", page)
+		}
+	}
+}
+
+func TestNewInstanceFailsDeliveredProcesses(t *testing.T) {
+	st := New("tok")
+	n := node("n1", "default")
+	n.Instance = "a"
+	id := mustRegister(t, st, n).ID
+	delivered, queued := startOne(t, st), startOne(t, st)
+	takeJob(t, st, id)
+
+	mustRegister(t, st, n)
+	if p, _ := st.Process(delivered.PID); p.Done() {
+		t.Fatalf("the same agent registered again and its process failed: %+v", p)
+	}
+	n.Instance = "b"
+	mustRegister(t, st, n)
+	if p, _ := st.Process(delivered.PID); p.State != api.StateFailed {
+		t.Errorf("process of the old agent = %+v, want failed", p)
+	}
+	if p, _ := st.Process(queued.PID); p.State != api.StatePending {
+		t.Errorf("queued process = %+v, want pending", p)
+	}
+	if job := takeJob(t, st, id); job.PID != queued.PID {
+		t.Errorf("new agent got pid %d, want %d", job.PID, queued.PID)
+	}
+}
+
+func TestPIDsContinueAboveTheNodes(t *testing.T) {
+	st := New("tok")
+	n := node("n1", "default")
+	n.LastPID = 5000
+	mustRegister(t, st, n)
+	if p := startOne(t, st); p.PID != 5001 {
+		t.Fatalf("pid = %d, want 5001", p.PID)
+	}
+}
+
+func TestPlacementCountsProcessesBeforeTheHeartbeat(t *testing.T) {
+	st := New("tok")
+	mustRegister(t, st, node("n1", "default"))
+	id := mustRegister(t, st, node("n2", "default")).ID
+	st.Heartbeat(id, api.Heartbeat{Running: 2})
+	seen := map[string]int{}
+	for range 6 {
+		seen[startOne(t, st).Node]++
+	}
+	if seen["n1"] < 3 || seen["n2"] < 2 {
+		t.Fatalf("placement = %v, want both nodes used", seen)
+	}
+}
+
+func TestPlacementErrorNamesADownNode(t *testing.T) {
+	st := New("tok")
+	aged(st, mustRegister(t, st, node("n1", "default")).ID, time.Hour)
+	for _, want := range []string{"n1", "n1/default"} {
+		_, err := st.Start(api.StartRequest{Argv: []string{"x"}, Node: want})
+		if err == nil || !strings.Contains(err.Error(), "is down") {
+			t.Errorf("placement on %q = %v, want a down error", want, err)
+		}
+	}
+}
+
+func TestRequeueKeepsTheJob(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	p := startOne(t, st)
+	st.Requeue(id, takeJob(t, st, id))
+	if job := takeJob(t, st, id); job.PID != p.PID || job.Kind != api.JobExec {
+		t.Fatalf("job = %+v, want the one that was put back", job)
+	}
+}
+
+func TestRequeueDropsAFailedProcess(t *testing.T) {
+	st := New("tok")
+	n := node("n1", "default")
+	n.Instance = "old"
+	id := mustRegister(t, st, n).ID
+	p := startOne(t, st)
+	job := takeJob(t, st, id)
+	n.Instance = "new"
+	mustRegister(t, st, n) // fails the delivered process
+	st.Requeue(id, job)
+	if next := startOne(t, st); takeJob(t, st, id).PID != next.PID {
+		t.Fatalf("the new agent got the job of pid %d, which already failed", p.PID)
+	}
+}
+
+func TestReapForgetsTheOldestFinished(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	running := startOne(t, st)
+	takeJob(t, st, id)
+	first := startOne(t, st)
+	takeJob(t, st, id)
+	st.Exit(first.PID, api.ExitReport{})
+	for range maxFinished {
+		p := startOne(t, st)
+		takeJob(t, st, id)
+		st.Exit(p.PID, api.ExitReport{})
+	}
+	st.Reap()
+	if _, ok := st.Process(first.PID); ok {
+		t.Error("the oldest finished process is still in the table")
+	}
+	if _, ok := st.Process(running.PID); !ok {
+		t.Error("a live process was forgotten")
+	}
+	if got := len(st.Processes()); got != maxFinished+1 {
+		t.Errorf("table has %d processes, want %d", got, maxFinished+1)
 	}
 }

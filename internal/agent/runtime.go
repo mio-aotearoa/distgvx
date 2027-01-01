@@ -5,11 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gfire-sigs/distgvx/internal/api"
 )
@@ -40,6 +41,9 @@ type Runtime interface {
 	Start(ctx context.Context, spec ExecSpec, sink Sink) (guestPID int32, err error)
 	Signal(guestPID int32, signal string) error
 	Info() (sandboxID string, backend string)
+	// Done is closed when the runtime can run no more processes, because its
+	// sandbox stopped. A nil channel means that this cannot happen.
+	Done() <-chan struct{}
 	Close() error
 }
 
@@ -82,14 +86,11 @@ func (r *hostRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int3
 	if len(spec.Stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(spec.Stdin)
 	}
-	outpipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return 0, err
-	}
-	errpipe, err := cmd.StderrPipe()
-	if err != nil {
-		return 0, err
-	}
+	// With writers, Wait returns only after it copied all output. WaitDelay
+	// bounds that when a background child keeps the pipes open.
+	cmd.Stdout = sinkWriter{sink, api.StreamStdout}
+	cmd.Stderr = sinkWriter{sink, api.StreamStderr}
+	cmd.WaitDelay = hostWaitDelay
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
@@ -98,29 +99,11 @@ func (r *hostRuntime) Start(ctx context.Context, spec ExecSpec, sink Sink) (int3
 	r.cmds[pid] = cmd
 	r.mu.Unlock()
 
-	var wg sync.WaitGroup
-	for _, s := range []struct {
-		name string
-		rd   io.ReadCloser
-	}{{api.StreamStdout, outpipe}, {api.StreamStderr, errpipe}} {
-		wg.Add(1)
-		go func(name string, rd io.ReadCloser) {
-			defer wg.Done()
-			buf := make([]byte, 32<<10)
-			for {
-				n, err := rd.Read(buf)
-				if n > 0 {
-					sink.Log(name, append([]byte(nil), buf[:n]...))
-				}
-				if err != nil {
-					return
-				}
-			}
-		}(s.name, s.rd)
-	}
 	go func() {
 		err := cmd.Wait()
-		wg.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil // the process itself exited with 0
+		}
 		r.mu.Lock()
 		delete(r.cmds, pid)
 		r.mu.Unlock()
@@ -152,7 +135,31 @@ func (r *hostRuntime) Signal(guestPID int32, signal string) error {
 	if !ok {
 		return fmt.Errorf("unknown signal %q", signal)
 	}
-	return syscall.Kill(int(guestPID), sig)
+	// Only signal our own children: PID 0 or a negative one is a process group,
+	// and a PID that is not in the map can belong to anything.
+	r.mu.Lock()
+	cmd, ok := r.cmds[guestPID]
+	r.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no process %d", guestPID)
+	}
+	return cmd.Process.Signal(sig)
+}
+
+func (r *hostRuntime) Done() <-chan struct{} { return nil }
+
+// hostWaitDelay is how long output is still read after a process ended.
+const hostWaitDelay = 2 * time.Second
+
+// sinkWriter sends one output stream of a process to its sink.
+type sinkWriter struct {
+	sink   Sink
+	stream string
+}
+
+func (w sinkWriter) Write(p []byte) (int, error) {
+	w.sink.Log(w.stream, bytes.Clone(p))
+	return len(p), nil
 }
 
 func (r *hostRuntime) Info() (string, string) { return "", "host" }
@@ -199,8 +206,8 @@ func signalByName(name string) (syscall.Signal, bool) {
 }
 
 func parseSignalNum(s string) (syscall.Signal, error) {
-	var n int
-	if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
+	n, err := strconv.Atoi(s)
+	if err != nil {
 		return 0, err
 	}
 	if n <= 0 || n > 64 {

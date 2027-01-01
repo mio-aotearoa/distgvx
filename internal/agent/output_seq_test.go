@@ -217,3 +217,38 @@ func TestLogSinkDropsANumberItAlreadySent(t *testing.T) {
 		t.Fatalf("got %+v, want the two records once each", got)
 	}
 }
+
+func TestLogSinkKeepsARecordThatComesAfterItsGap(t *testing.T) {
+	sink, sent := collectRecords(t)
+	sink.LogSeq(api.StreamStderr, 2, []byte("two\n"))
+	sink.flushWith(true)
+	sink.LogSeq(api.StreamStdout, 1, []byte("one\n"))
+	sink.LogSeq(api.StreamStdout, 1, []byte("one again\n"))
+	sink.flushWith(true)
+	got := sent()
+	if len(got) != 2 || string(got[1].Data) != "one\n" {
+		t.Fatalf("got %+v, want two and then the late one", got)
+	}
+}
+
+func TestSplitRecords(t *testing.T) {
+	recs := []api.LogRecord{
+		{Stream: "a", Data: []byte("123")},
+		{Stream: "b", Data: []byte("4567890123")},
+		{Stream: "a", Data: []byte("4")},
+	}
+	var all string
+	for _, batch := range splitRecords(recs, 4) {
+		size := 0
+		for _, r := range batch {
+			size += len(r.Data)
+			all += string(r.Data)
+		}
+		if size == 0 || size > 4 {
+			t.Errorf("batch of %d bytes, want 1 to 4", size)
+		}
+	}
+	if all != "12345678901234" {
+		t.Errorf("data = %q", all)
+	}
+}

@@ -10,9 +10,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,7 +26,6 @@ import (
 	"github.com/gfire-sigs/distgvx/internal/api"
 	"github.com/gfire-sigs/distgvx/internal/client"
 	"github.com/gfire-sigs/distgvx/internal/coord"
-	"net/http"
 )
 
 const version = "0.1.0"
@@ -95,6 +97,7 @@ func usage() {
   inspect    print one process as JSON
 
 Common flags: -coordinator URL, -token TOKEN, -token-file FILE
+"serve" takes -listen, -token and -token-file-out instead; see serve -h.
 `)
 }
 
@@ -105,13 +108,9 @@ func (g *globals) add(fs *flag.FlagSet) {
 }
 
 func (g *globals) client() (*client.Client, error) {
-	token := g.token
-	if g.tokenFile != "" {
-		raw, err := os.ReadFile(g.tokenFile)
-		if err != nil {
-			return nil, err
-		}
-		token = strings.TrimSpace(string(raw))
+	token, err := readTokenFlag(g.token, g.tokenFile)
+	if err != nil {
+		return nil, err
 	}
 	return client.New(g.coordinator, token), nil
 }
@@ -144,30 +143,19 @@ func cmdServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var g globals
 	listen := fs.String("listen", "127.0.0.1:7777", "listen address")
-	tokenFileOut := fs.String("token-file-out", "", "write a freshly generated token to this file")
+	tokenFileOut := fs.String("token-file-out", "", "write the token to this file; without -token, a token that is already in the file is used again")
 	printToken := fs.Bool("print-token", false, "print the token on start")
 	fs.StringVar(&g.token, "token", os.Getenv("DISTGVX_TOKEN"), "cluster token (empty: generate one)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	token := g.token
-	if token == "" {
-		if raw := os.Getenv("DISTGVX_TOKEN"); raw != "" {
-			token = raw
-		} else {
-			buf := make([]byte, 24)
-			if _, err := rand.Read(buf); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
-			token = hex.EncodeToString(buf)
-		}
+	token, err := serveToken(g.token, *tokenFileOut)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx serve:", err)
+		return 1
 	}
-	if *tokenFileOut != "" {
-		if err := os.WriteFile(*tokenFileOut, []byte(token+"\n"), 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
+	if g.token == "" && *tokenFileOut == "" && !*printToken {
+		fmt.Fprintln(os.Stderr, "distgvx serve: generated a token that nobody can see; use -print-token or -token-file-out")
 	}
 	if *printToken {
 		fmt.Println(token)
@@ -181,10 +169,18 @@ func cmdServe(args []string) int {
 		}
 	}()
 	coordinator := "http://" + *listen
-	srv := &http.Server{Addr: *listen, Handler: coord.Handler(st, coordinator)}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           coord.Handler(st, coordinator),
+		ReadHeaderTimeout: 10 * time.Second,
+		// Long polls end at shutdown, so it does not have to wait for them.
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	shutdown := make(chan struct{})
 	go func() {
+		defer close(shutdown)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -195,7 +191,37 @@ func cmdServe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	<-shutdown // ListenAndServe returns before the open requests are done
 	return 0
+}
+
+// serveToken returns the cluster token: the given one, else the one already in
+// file, else a new one. It leaves the token in file when file is set. Reading
+// the file first keeps the token over a restart, so the nodes stay valid.
+func serveToken(token, file string) (string, error) {
+	if token == "" && file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		token = strings.TrimSpace(string(raw))
+		if token != "" {
+			return token, nil
+		}
+	}
+	if token == "" {
+		buf := make([]byte, 24)
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		token = hex.EncodeToString(buf)
+	}
+	if file != "" {
+		if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+			return "", err
+		}
+	}
+	return token, nil
 }
 
 // node runs the node agent.
@@ -233,6 +259,8 @@ func cmdNode(args []string) int {
 			fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
 			return 2
 		}
+		// An explicit share replaces a default one for the same path.
+		shares = slices.DeleteFunc(shares, func(old api.Share) bool { return old.Path == sh.Path })
 		shares = append(shares, sh)
 	}
 	token, err := readTokenFlag(g.token, g.tokenFile)
@@ -347,8 +375,7 @@ func cmdRun(args []string) int {
 			return 2
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx := context.Background()
 	p, err := c.Start(ctx, api.StartRequest{
 		Argv:      argv,
 		Env:       envv,
@@ -368,13 +395,25 @@ func cmdRun(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "distgvx: pid %d on %s/%s\n", p.PID, p.Node, p.Container)
 
+	// Pass the first interrupt on to the process and keep reading, so its last
+	// output and its exit status are not lost. A second one ends this client.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		name := "SIGINT"
+		if <-sigs == syscall.SIGTERM {
+			name = "SIGTERM"
+		}
+		signal.Reset(syscall.SIGINT, syscall.SIGTERM)
+		if err := c.Signal(ctx, p.PID, name); err != nil {
+			fmt.Fprintln(os.Stderr, "distgvx run:", err)
+		}
+	}()
+
 	from := 0
 	for {
 		page, err := c.Logs(ctx, p.PID, from, true)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return 130
-			}
 			fmt.Fprintln(os.Stderr, "distgvx run:", err)
 			return 1
 		}
@@ -389,14 +428,6 @@ func cmdRun(args []string) int {
 				return 128 + int(page.Signal)
 			}
 			return page.ExitCode
-		}
-		select {
-		case <-ctx.Done():
-			// Send the signal to the guest, then keep reading until the exit
-			// report arrives so that output is not lost.
-			_ = c.Signal(context.Background(), p.PID, "SIGINT")
-			ctx = context.Background()
-		default:
 		}
 	}
 }

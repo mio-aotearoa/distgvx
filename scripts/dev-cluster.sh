@@ -22,8 +22,8 @@ coord="http://127.0.0.1:$port"
 bin=${DISTGVX_BIN:-$state/distgvx}
 export DISTGVX_TOKEN="$token"
 
+mkdir -p "$state"
 if [[ -z ${DISTGVX_BIN:-} ]]; then
-  mkdir -p "$state"
   (cd "$root" && go build -o "$bin" ./cmd/distgvx)
 fi
 
@@ -62,8 +62,19 @@ up() {
       "${shares[@]}" >"$state/$key.log" 2>&1 &
     echo $! >"$state/$key.pid"
   done
-  sleep 2
-  "$bin" nodes -coordinator "$coord" || { echo "nodes did not register; see $state/*.log" >&2; return 1; }
+  # The first start pulls the image, so this can take a while.
+  local up=0
+  for _ in $(seq 1 120); do
+    # A failed call counts as no nodes; the next round tries again.
+    up=$({ "$bin" nodes -coordinator "$coord" || true; } | awk '$3 == "up"' | wc -l)
+    if ((up == 3)); then break; fi
+    sleep 0.5
+  done
+  "$bin" nodes -coordinator "$coord"
+  if ((up != 3)); then
+    echo "only $up of 3 nodes registered; see $state/*.log" >&2
+    return 1
+  fi
 }
 
 down() {

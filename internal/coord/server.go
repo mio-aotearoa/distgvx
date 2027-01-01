@@ -116,7 +116,16 @@ func (h *handler) jobs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, api.Error{Error: err.Error()})
 		return
 	}
+	// The node may have gone away while the job was taken from the queue. Put
+	// the job back then, or its process stays pending for ever.
+	if r.Context().Err() != nil {
+		h.st.Requeue(nodeID, job)
+		return
+	}
 	writeJSON(w, http.StatusOK, job)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		h.st.Requeue(nodeID, job)
+	}
 }
 
 func (h *handler) start(w http.ResponseWriter, r *http.Request) {
