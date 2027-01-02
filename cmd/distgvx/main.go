@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,7 +30,7 @@ import (
 	"github.com/gfire-sigs/distgvx/internal/coord"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 // maxStdinBytes bounds the input that `run -i` captures. It stays below the
 // coordinator request limit, and a bigger input belongs in a shared file.
@@ -39,6 +41,7 @@ type globals struct {
 	coordinator string
 	token       string
 	tokenFile   string
+	caFile      string
 }
 
 func main() {
@@ -96,8 +99,8 @@ func usage() {
   cluster    show the shared filesystem paths
   inspect    print one process as JSON
 
-Common flags: -coordinator URL, -token TOKEN, -token-file FILE
-"serve" takes -listen, -token and -token-file-out instead; see serve -h.
+Common flags: -coordinator URL, -token TOKEN, -token-file FILE, -ca-file FILE
+"serve" has its own flags; see serve -h.
 `)
 }
 
@@ -105,6 +108,23 @@ func (g *globals) add(fs *flag.FlagSet) {
 	fs.StringVar(&g.coordinator, "coordinator", envOr("DISTGVX_COORDINATOR", "http://127.0.0.1:7777"), "coordinator URL")
 	fs.StringVar(&g.token, "token", os.Getenv("DISTGVX_TOKEN"), "cluster token")
 	fs.StringVar(&g.tokenFile, "token-file", "", "file with the cluster token")
+	fs.StringVar(&g.caFile, "ca-file", os.Getenv("DISTGVX_CA_FILE"), "PEM file with the CA of an https coordinator (default: the system roots)")
+}
+
+// tlsConfig returns nil when the system roots are to be used.
+func (g *globals) tlsConfig() (*tls.Config, error) {
+	if g.caFile == "" {
+		return nil, nil
+	}
+	pem, err := os.ReadFile(g.caFile)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s has no certificate", g.caFile)
+	}
+	return &tls.Config{RootCAs: roots}, nil
 }
 
 func (g *globals) client() (*client.Client, error) {
@@ -112,7 +132,11 @@ func (g *globals) client() (*client.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return client.New(g.coordinator, token), nil
+	conf, err := g.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	return client.New(g.coordinator, token, conf), nil
 }
 
 func envOr(key, def string) string {
@@ -146,7 +170,14 @@ func cmdServe(args []string) int {
 	tokenFileOut := fs.String("token-file-out", "", "write the token to this file; without -token, a token that is already in the file is used again")
 	printToken := fs.Bool("print-token", false, "print the token on start")
 	fs.StringVar(&g.token, "token", os.Getenv("DISTGVX_TOKEN"), "cluster token (empty: generate one)")
+	pidFile := fs.String("pid-file", "", "keep the cluster PID counter in this file, so a restart does not repeat PIDs")
+	certFile := fs.String("tls-cert", "", "PEM certificate; serve https (needs -tls-key)")
+	keyFile := fs.String("tls-key", "", "PEM key of -tls-cert")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if (*certFile == "") != (*keyFile == "") {
+		fmt.Fprintln(os.Stderr, "distgvx serve: -tls-cert and -tls-key go together")
 		return 2
 	}
 	token, err := serveToken(g.token, *tokenFileOut)
@@ -161,6 +192,12 @@ func cmdServe(args []string) int {
 		fmt.Println(token)
 	}
 	st := coord.New(token)
+	if *pidFile != "" {
+		if err := st.PersistPIDs(*pidFile); err != nil {
+			fmt.Fprintln(os.Stderr, "distgvx serve:", err)
+			return 1
+		}
+	}
 	go func() {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
@@ -168,7 +205,14 @@ func cmdServe(args []string) int {
 			st.Reap()
 		}
 	}()
-	coordinator := "http://" + *listen
+	scheme := "http"
+	if *certFile != "" {
+		scheme = "https"
+	}
+	coordinator := scheme + "://" + *listen
+	if host, _, err := net.SplitHostPort(*listen); err == nil && scheme == "http" && !isLoopback(host) {
+		fmt.Fprintln(os.Stderr, "distgvx serve: warning: the token crosses the network in plain text; use -tls-cert and -tls-key, or a trusted network such as WireGuard")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	srv := &http.Server{
@@ -186,13 +230,22 @@ func cmdServe(args []string) int {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	fmt.Fprintf(os.Stderr, "distgvx coordinator listening on %s\n", *listen)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	fmt.Fprintf(os.Stderr, "distgvx coordinator listening on %s\n", coordinator)
+	serve := srv.ListenAndServe
+	if scheme == "https" {
+		serve = func() error { return srv.ListenAndServeTLS(*certFile, *keyFile) }
+	}
+	if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	<-shutdown // ListenAndServe returns before the open requests are done
 	return 0
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
 // serveToken returns the cluster token: the given one, else the one already in
@@ -217,6 +270,9 @@ func serveToken(token, file string) (string, error) {
 		token = hex.EncodeToString(buf)
 	}
 	if file != "" {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
 			return "", err
 		}
@@ -268,9 +324,15 @@ func cmdNode(args []string) int {
 		fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
 		return 1
 	}
+	conf, err := g.tlsConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx node: %v\n", err)
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	cfg := agent.Config{
+		TLS:         conf,
 		Coordinator: g.coordinator,
 		Token:       token,
 		Name:        *name,
@@ -410,26 +472,25 @@ func cmdRun(args []string) int {
 		}
 	}()
 
-	from := 0
-	for {
-		page, err := c.Logs(ctx, p.PID, from, true)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "distgvx run:", err)
-			return 1
-		}
-		printRecords(page.Records)
-		from = page.Next
-		if page.Done {
-			if page.Error != "" {
-				fmt.Fprintln(os.Stderr, "distgvx run:", page.Error)
-				return 1
-			}
-			if page.Signal != 0 {
-				return 128 + int(page.Signal)
-			}
-			return page.ExitCode
-		}
+	page, err := c.Follow(ctx, p.PID, printRecords)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "distgvx run:", err)
+		return 1
 	}
+	return exitStatus(page)
+}
+
+// exitStatus is the exit status of run: the one of the process, as a shell
+// reports it.
+func exitStatus(page api.LogPage) int {
+	if page.Error != "" {
+		fmt.Fprintln(os.Stderr, "distgvx run:", page.Error)
+		return max(page.ExitCode, 1)
+	}
+	if page.Signal != 0 {
+		return 128 + int(page.Signal)
+	}
+	return page.ExitCode
 }
 
 func printRecords(recs []api.LogRecord) {
@@ -437,6 +498,8 @@ func printRecords(recs []api.LogRecord) {
 		switch r.Stream {
 		case api.StreamStderr:
 			os.Stderr.Write(r.Data)
+		case api.StreamSystem: // a note of distgvx, not output
+			fmt.Fprintf(os.Stderr, "distgvx: %s", r.Data)
 		default:
 			os.Stdout.Write(r.Data)
 		}
@@ -549,22 +612,18 @@ func cmdLogs(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	from := 0
-	for {
-		page, err := c.Logs(ctx, int32(pid), from, *follow)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return 0
-			}
-			fmt.Fprintln(os.Stderr, "distgvx logs:", err)
-			return 1
-		}
+	if *follow {
+		_, err = c.Follow(ctx, int32(pid), printRecords)
+	} else {
+		var page api.LogPage
+		page, err = c.Logs(ctx, int32(pid), 0, false)
 		printRecords(page.Records)
-		from = page.Next
-		if !*follow || page.Done {
-			return 0
-		}
 	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "distgvx logs:", err)
+		return 1
+	}
+	return 0
 }
 
 func cmdNodes(args []string) int {

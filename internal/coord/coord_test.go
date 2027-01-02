@@ -2,6 +2,9 @@ package coord
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +25,10 @@ func aged(st *Store, id string, age time.Duration) {
 
 func mustRegister(t *testing.T, st *Store, n api.Node) api.Node {
 	t.Helper()
-	out := st.Register(n)
+	out, err := st.Register(n, nil)
+	if err != nil {
+		t.Fatalf("register %q: %v", n.Name, err)
+	}
 	if out.ID == "" {
 		t.Fatalf("register %q: empty id", n.Name)
 	}
@@ -63,7 +69,7 @@ func TestRegisterKeepsStartedAtAndRefreshes(t *testing.T) {
 	st := New("tok")
 	first := mustRegister(t, st, node("n1", "default"))
 	time.Sleep(2 * time.Millisecond)
-	again := st.Register(node("n1", "default"))
+	again := mustRegister(t, st, node("n1", "default"))
 	if !again.StartedAt.Equal(first.StartedAt) {
 		t.Fatalf("started at changed: %v -> %v", first.StartedAt, again.StartedAt)
 	}
@@ -92,20 +98,31 @@ func TestNodesHealthWindow(t *testing.T) {
 	}
 }
 
+func beat(t *testing.T, st *Store, id string, held ...api.HeldProcess) []int32 {
+	t.Helper()
+	reply, err := st.Heartbeat(id, "", api.Heartbeat{Total: 7, Processes: held})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply.Kill
+}
+
 func TestHeartbeat(t *testing.T) {
 	st := New("tok")
 	id := mustRegister(t, st, node("n1", "default")).ID
+	startOne(t, st)
 	aged(st, id, healthyWindow+time.Second)
-	if !st.Heartbeat(id, api.Heartbeat{Running: 3, Total: 7}) {
-		t.Fatal("heartbeat for known node failed")
-	}
+	beat(t, st, id)
 	for _, n := range st.Nodes() {
-		if !n.Healthy || n.Running != 3 || n.Total != 7 {
+		if !n.Healthy || n.Running != 1 || n.Total != 7 {
 			t.Fatalf("node after heartbeat = %+v", n)
 		}
 	}
-	if st.Heartbeat("nope/default", api.Heartbeat{}) {
-		t.Fatal("heartbeat for unknown node was accepted")
+	if _, err := st.Heartbeat("nope/default", "", api.Heartbeat{}); !errors.Is(err, errUnknownNode) {
+		t.Fatalf("heartbeat for unknown node = %v", err)
+	}
+	if _, err := st.Heartbeat(id, "other", api.Heartbeat{}); !errors.Is(err, errInstance) {
+		t.Fatalf("heartbeat of another agent = %v", err)
 	}
 }
 
@@ -159,14 +176,14 @@ func TestStartAllocatesPIDsAndQueuesJob(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	job, err := st.WaitJob(ctx, id)
+	job, err := st.WaitJob(ctx, id, "")
 	if err != nil {
 		t.Fatalf("wait job: %v", err)
 	}
 	if job.Kind != api.JobExec || job.PID != first.PID || job.Argv[0] != "/bin/echo" {
 		t.Fatalf("job = %+v", job)
 	}
-	next, err := st.WaitJob(ctx, id)
+	next, err := st.WaitJob(ctx, id, "")
 	if err != nil {
 		t.Fatalf("wait job: %v", err)
 	}
@@ -186,7 +203,7 @@ func TestStartForwardsStdin(t *testing.T) {
 	input[0] = 'X'
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	job, err := st.WaitJob(ctx, id)
+	job, err := st.WaitJob(ctx, id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,10 +239,13 @@ func TestStartCopiesArgvAndEnv(t *testing.T) {
 
 func TestPlacementFewestRunning(t *testing.T) {
 	st := New("tok")
-	busy := mustRegister(t, st, node("n1", "default")).ID
+	mustRegister(t, st, node("n1", "default"))
 	idle := mustRegister(t, st, node("n2", "default")).ID
-	st.Heartbeat(busy, api.Heartbeat{Running: 5})
-	st.Heartbeat(idle, api.Heartbeat{Running: 1})
+	for range 5 {
+		if _, err := st.Start(api.StartRequest{Argv: []string{"x"}, Node: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	for i := 0; i < 3; i++ {
 		p, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
@@ -344,6 +364,14 @@ func TestReapFailsProcessesOfDownNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	takeJob(t, st, id)
+	if job := takeJob(t, st, id); job.PID != running.PID {
+		t.Fatalf("job = %+v", job)
+	}
+	pending, err = st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	st.Started(running.PID, 9)
 	other, err := st.Start(api.StartRequest{Argv: []string{"/bin/true"}, Node: "n2"})
 	if err != nil {
@@ -351,7 +379,7 @@ func TestReapFailsProcessesOfDownNode(t *testing.T) {
 	}
 	st.Started(other.PID, 9)
 
-	aged(st, id, healthyWindow+time.Second)
+	aged(st, id, lostWindow+time.Second)
 	if len(st.nodes[id].jobs) == 0 {
 		t.Fatal("expected queued jobs before reap")
 	}
@@ -390,14 +418,14 @@ func TestSignal(t *testing.T) {
 	// Drain the exec job.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, err := st.WaitJob(ctx, id); err != nil {
+	if _, err := st.WaitJob(ctx, id, ""); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := st.Signal(p.PID, ""); err != nil {
 		t.Fatalf("signal: %v", err)
 	}
-	job, err := st.WaitJob(ctx, id)
+	job, err := st.WaitJob(ctx, id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +489,7 @@ func TestAppendLogAndLogBytes(t *testing.T) {
 	mustRegister(t, st, node("n1", "default"))
 	p, _ := st.Start(api.StartRequest{Argv: []string{"/bin/true"}})
 
-	st.AppendLog(p.PID, []api.LogRecord{
+	st.AppendLog(p.PID, 0, []api.LogRecord{
 		{Stream: api.StreamStdout, Data: []byte("hello")},
 		{Stream: api.StreamStderr, Data: []byte("oops")},
 	})
@@ -511,7 +539,7 @@ func TestLogsWaitWakesOnAppend(t *testing.T) {
 	}()
 
 	time.Sleep(50 * time.Millisecond)
-	st.AppendLog(p.PID, []api.LogRecord{{Stream: api.StreamStdout, Data: []byte("late")}})
+	st.AppendLog(p.PID, 0, []api.LogRecord{{Stream: api.StreamStdout, Data: []byte("late")}})
 
 	select {
 	case page := <-done:
@@ -544,7 +572,7 @@ func TestLogsWaitTimesOut(t *testing.T) {
 }
 
 func TestLogRingIsBounded(t *testing.T) {
-	b := newLogBuf(10)
+	b := newLogBuf(2*recordOverhead + 10)
 	b.add([]api.LogRecord{{Data: []byte("aaaa")}, {Data: []byte("bbbb")}})
 	if b.base != 0 {
 		t.Fatalf("base = %d, want 0", b.base)
@@ -563,7 +591,7 @@ func TestLogRingIsBounded(t *testing.T) {
 		t.Fatalf("page from a stale index = %+v", recs)
 	}
 	// One record larger than the ring is still kept.
-	b.add([]api.LogRecord{{Data: make([]byte, 50)}})
+	b.add([]api.LogRecord{{Data: make([]byte, 500)}})
 	recs, _, _ = b.page(0)
 	if len(recs) != 1 {
 		t.Fatalf("ring kept %d records, want the single oversized one", len(recs))
@@ -609,10 +637,10 @@ func TestWaitJobContext(t *testing.T) {
 	id := mustRegister(t, st, node("n1", "default")).ID
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if _, err := st.WaitJob(ctx, id); err == nil {
+	if _, err := st.WaitJob(ctx, id, ""); err == nil {
 		t.Fatal("wait job without any job returned")
 	}
-	if _, err := st.WaitJob(context.Background(), "nope/default"); err == nil {
+	if _, err := st.WaitJob(context.Background(), "nope/default", ""); err == nil {
 		t.Fatal("wait job on an unknown node returned")
 	}
 }
@@ -628,9 +656,14 @@ func startOne(t *testing.T, st *Store) api.Process {
 
 func takeJob(t *testing.T, st *Store, id string) api.Job {
 	t.Helper()
+	return takeJobAs(t, st, id, "")
+}
+
+func takeJobAs(t *testing.T, st *Store, id, instance string) api.Job {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	job, err := st.WaitJob(ctx, id)
+	job, err := st.WaitJob(ctx, id, instance)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,46 +708,195 @@ func TestNewInstanceFailsDeliveredProcesses(t *testing.T) {
 	n.Instance = "a"
 	id := mustRegister(t, st, n).ID
 	delivered, queued := startOne(t, st), startOne(t, st)
-	takeJob(t, st, id)
+	takeJobAs(t, st, id, "a")
 
 	mustRegister(t, st, n)
 	if p, _ := st.Process(delivered.PID); p.Done() {
 		t.Fatalf("the same agent registered again and its process failed: %+v", p)
 	}
 	n.Instance = "b"
+	if _, err := st.Register(n, nil); !errors.Is(err, errInstance) {
+		t.Fatalf("a second agent took the name of a live one: %v", err)
+	}
+	aged(st, id, healthyWindow+time.Second)
 	mustRegister(t, st, n)
+	if _, err := st.WaitJob(context.Background(), id, "a"); !errors.Is(err, errInstance) {
+		t.Errorf("the old agent still polls: %v", err)
+	}
 	if p, _ := st.Process(delivered.PID); p.State != api.StateFailed {
 		t.Errorf("process of the old agent = %+v, want failed", p)
 	}
 	if p, _ := st.Process(queued.PID); p.State != api.StatePending {
 		t.Errorf("queued process = %+v, want pending", p)
 	}
-	if job := takeJob(t, st, id); job.PID != queued.PID {
+	if job := takeJobAs(t, st, id, "b"); job.PID != queued.PID {
 		t.Errorf("new agent got pid %d, want %d", job.PID, queued.PID)
 	}
 }
 
-func TestPIDsContinueAboveTheNodes(t *testing.T) {
+func TestRestartedCoordinatorTakesProcessesBack(t *testing.T) {
 	st := New("tok")
-	n := node("n1", "default")
-	n.LastPID = 5000
-	mustRegister(t, st, n)
+	n, err := st.Register(node("n1", "default"), []api.Process{
+		{PID: 5000, GuestPID: 5000, Argv: []string{"/bin/sleep", "9"}},
+		{PID: 4000, Argv: []string{"/bin/true"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := st.Process(5000); p.State != api.StateRunning || p.NodeID != n.ID || p.Argv[0] != "/bin/sleep" {
+		t.Errorf("running process = %+v", p)
+	}
+	if p, _ := st.Process(4000); p.State != api.StatePending {
+		t.Errorf("waiting process = %+v", p)
+	}
+	if err := st.Signal(5000, ""); err != nil {
+		t.Error(err)
+	}
 	if p := startOne(t, st); p.PID != 5001 {
-		t.Fatalf("pid = %d, want 5001", p.PID)
+		t.Errorf("new pid = %d, want 5001", p.PID)
+	}
+	st.Exit(5000, api.ExitReport{ExitCode: 4})
+	if p, _ := st.Process(5000); p.State != api.StateExited || p.ExitCode != 4 {
+		t.Errorf("after the exit = %+v", p)
 	}
 }
 
-func TestPlacementCountsProcessesBeforeTheHeartbeat(t *testing.T) {
+func TestSilentNodeIsLostAndComesBack(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	p := startOne(t, st)
+	takeJob(t, st, id)
+	st.Started(p.PID, 9)
+	state := func(want string) {
+		t.Helper()
+		if got, _ := st.Process(p.PID); got.State != want {
+			t.Fatalf("state = %q, want %q", got.State, want)
+		}
+	}
+	aged(st, id, healthyWindow+time.Second)
+	st.Reap()
+	state(api.StateLost)
+	if err := st.Signal(p.PID, ""); err == nil {
+		t.Error("a signal to a lost process was accepted")
+	}
+	if kill := beat(t, st, id, api.HeldProcess{PID: p.PID, GuestPID: 9}); len(kill) != 0 {
+		t.Errorf("kill = %v", kill)
+	}
+	state(api.StateRunning)
+
+	// Too long away: the process failed, so the node must kill it.
+	aged(st, id, lostWindow+time.Second)
+	st.Reap()
+	state(api.StateFailed)
+	if kill := beat(t, st, id, api.HeldProcess{PID: p.PID, GuestPID: 9}); len(kill) != 1 || kill[0] != p.PID {
+		t.Errorf("kill = %v, want the abandoned process", kill)
+	}
+	state(api.StateFailed)
+}
+
+func TestHeartbeatFindsMissingProcesses(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	started, lostJob, queued := startOne(t, st), startOne(t, st), startOne(t, st)
+	takeJob(t, st, id)
+	takeJob(t, st, id)
+	st.Started(started.PID, 9)
+	for range maxMissed {
+		beat(t, st, id)
+	}
+	if p, _ := st.Process(started.PID); p.State != api.StateFailed {
+		t.Errorf("a process that the node no longer has = %+v", p)
+	}
+	// The job that got lost on the way comes again, after the queued one.
+	for _, want := range []int32{queued.PID, lostJob.PID} {
+		if job := takeJob(t, st, id); job.PID != want || len(job.Argv) == 0 {
+			t.Errorf("job = %+v, want pid %d", job, want)
+		}
+	}
+}
+
+func TestLeaveFailsProcessesAtOnce(t *testing.T) {
+	st := New("tok")
+	id := mustRegister(t, st, node("n1", "default")).ID
+	p := startOne(t, st)
+	if err := st.Leave(id, "other", ""); !errors.Is(err, errInstance) {
+		t.Errorf("leave of another agent = %v", err)
+	}
+	if err := st.Leave(id, "", "the sandbox stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Process(p.PID); got.State != api.StateFailed || !strings.Contains(got.Error, "sandbox stopped") {
+		t.Errorf("process = %+v", got)
+	}
+	if len(st.Nodes()) != 0 {
+		t.Error("the node is still registered")
+	}
+}
+
+func TestRepeatedLogBatchIsDropped(t *testing.T) {
 	st := New("tok")
 	mustRegister(t, st, node("n1", "default"))
-	id := mustRegister(t, st, node("n2", "default")).ID
-	st.Heartbeat(id, api.Heartbeat{Running: 2})
+	p := startOne(t, st)
+	for _, batch := range []int64{1, 1, 2, 1} {
+		if !st.AppendLog(p.PID, batch, []api.LogRecord{{Stream: api.StreamStdout, Data: []byte("x")}}) {
+			t.Fatal("batch refused")
+		}
+	}
+	if got, _ := st.Process(p.PID); got.LogBytes != 2 {
+		t.Errorf("log bytes = %d, want 2", got.LogBytes)
+	}
+}
+
+func TestPIDsWrapAndSkipTheOnesInUse(t *testing.T) {
+	a := pidAllocator{next: maxPID}
+	used := func(pid int32) bool { return pid == minPID }
+	for _, want := range []int32{maxPID, minPID + 1, minPID + 2} {
+		if pid, err := a.alloc(used); err != nil || pid != want {
+			t.Errorf("pid = %d, %v, want %d", pid, err, want)
+		}
+	}
+	if _, err := a.alloc(func(int32) bool { return true }); err == nil {
+		t.Error("got a pid although all are in use")
+	}
+}
+
+func TestPIDFileKeepsTheCounter(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "sub", "pid")
+	var last int32
+	for range 3 {
+		st := New("tok")
+		if err := st.PersistPIDs(file); err != nil {
+			t.Fatal(err)
+		}
+		mustRegister(t, st, node("n1", "default"))
+		for range pidBlock + 1 {
+			p := startOne(t, st)
+			if p.PID <= last {
+				t.Fatalf("pid %d after %d", p.PID, last)
+			}
+			last = p.PID
+		}
+	}
+	if err := os.WriteFile(file, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := New("tok").PersistPIDs(file); err == nil {
+		t.Error("a broken pid file was accepted")
+	}
+}
+
+func TestPlacementUsesTheShareOfTheSlots(t *testing.T) {
+	st := New("tok")
+	small, big := node("small", ""), node("big", "")
+	small.MaxProcs, big.MaxProcs = 2, 8
+	mustRegister(t, st, small)
+	mustRegister(t, st, big)
 	seen := map[string]int{}
-	for range 6 {
+	for range 10 {
 		seen[startOne(t, st).Node]++
 	}
-	if seen["n1"] < 3 || seen["n2"] < 2 {
-		t.Fatalf("placement = %v, want both nodes used", seen)
+	if seen["small"] != 2 || seen["big"] != 8 {
+		t.Errorf("placement = %v, want both nodes full", seen)
 	}
 }
 
@@ -745,11 +927,12 @@ func TestRequeueDropsAFailedProcess(t *testing.T) {
 	n.Instance = "old"
 	id := mustRegister(t, st, n).ID
 	p := startOne(t, st)
-	job := takeJob(t, st, id)
+	job := takeJobAs(t, st, id, "old")
 	n.Instance = "new"
+	aged(st, id, healthyWindow+time.Second)
 	mustRegister(t, st, n) // fails the delivered process
 	st.Requeue(id, job)
-	if next := startOne(t, st); takeJob(t, st, id).PID != next.PID {
+	if next := startOne(t, st); takeJobAs(t, st, id, "new").PID != next.PID {
 		t.Fatalf("the new agent got the job of pid %d, which already failed", p.PID)
 	}
 }

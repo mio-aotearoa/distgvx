@@ -39,6 +39,7 @@ func request(t *testing.T, srv *httptest.Server, method, path, token string, bod
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set(api.VersionHeader, strconv.Itoa(api.APIVersion))
 	if token != "" {
 		req.Header.Set(api.TokenHeader, token)
 	}
@@ -77,6 +78,29 @@ func TestAuth(t *testing.T) {
 	resp, _ := request(t, srv, "GET", "/v1/cluster", "secret", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("good token gave %d", resp.StatusCode)
+	}
+}
+
+func TestAnotherAPIVersionIsRefused(t *testing.T) {
+	_, srv := newServer(t)
+	for _, v := range []string{"", "1"} {
+		req, err := http.NewRequest("GET", srv.URL+"/v1/cluster", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(api.TokenHeader, "secret")
+		if v != "" {
+			req.Header.Set(api.VersionHeader, v)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !bytes.Contains(raw, []byte("API version")) {
+			t.Errorf("version %q gave %d %s", v, resp.StatusCode, raw)
+		}
 	}
 }
 
@@ -231,7 +255,10 @@ func TestLifecycleEndpoints(t *testing.T) {
 		t.Fatalf("exec job poll gave %d", resp.StatusCode)
 	}
 
-	if resp, _ := request(t, srv, "POST", base+"/started", "secret", api.StartedReport{GuestPID: 7}); resp.StatusCode != http.StatusNoContent {
+	if resp, _ := request(t, srv, "POST", base+"/exit?node=n2/default", "secret", api.ExitReport{}); resp.StatusCode != http.StatusConflict {
+		t.Errorf("exit report of another node gave %d, want 409", resp.StatusCode)
+	}
+	if resp, _ := request(t, srv, "POST", base+"/started?node=n1/default", "secret", api.StartedReport{GuestPID: 7}); resp.StatusCode != http.StatusNoContent {
 		t.Errorf("started gave %d", resp.StatusCode)
 	}
 	if got, _ := st.Process(p.PID); got.GuestPID != 7 || got.State != api.StateRunning {
@@ -264,8 +291,8 @@ func TestLifecycleEndpoints(t *testing.T) {
 	if resp, _ := request(t, srv, "POST", "/v1/processes/99999/exit", "secret", api.ExitReport{}); resp.StatusCode != http.StatusNotFound {
 		t.Errorf("exit unknown gave %d", resp.StatusCode)
 	}
-	if resp, _ := request(t, srv, "POST", "/v1/processes/99999/logs", "secret", []api.LogRecord{}); resp.StatusCode != http.StatusNoContent {
-		t.Errorf("logs of unknown gave %d, want 204", resp.StatusCode)
+	if resp, _ := request(t, srv, "POST", "/v1/processes/99999/logs", "secret", []api.LogRecord{}); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("logs of unknown gave %d, want 404", resp.StatusCode)
 	}
 }
 
@@ -309,7 +336,7 @@ func TestLogEndpoints(t *testing.T) {
 func TestHeartbeatEndpoint(t *testing.T) {
 	_, srv := newServer(t)
 	registerNode(t, srv)
-	if resp, _ := request(t, srv, "POST", "/v1/nodes/heartbeat?node=n1%2Fdefault", "secret", api.Heartbeat{Running: 1}); resp.StatusCode != http.StatusNoContent {
+	if resp, _ := request(t, srv, "POST", "/v1/nodes/heartbeat?node=n1%2Fdefault", "secret", api.Heartbeat{}); resp.StatusCode != http.StatusOK {
 		t.Errorf("heartbeat gave %d", resp.StatusCode)
 	}
 	if resp, _ := request(t, srv, "POST", "/v1/nodes/heartbeat", "secret", api.Heartbeat{}); resp.StatusCode != http.StatusBadRequest {

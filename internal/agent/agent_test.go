@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -220,17 +222,25 @@ func TestSignalNumberMustBeANumber(t *testing.T) {
 }
 
 func TestShareMetaDirs(t *testing.T) {
-	one := shareMetaDirs("/m", []api.Share{{Path: "/nix", Mode: "ro"}, {Path: "/home", Mode: "rw"}})
-	if len(one) != 1 || one["/home"] != "/m" {
-		t.Errorf("one share = %v, want /m itself", one)
+	base := t.TempDir()
+	// An older version kept the metadata of a single share in base.
+	if err := os.WriteFile(filepath.Join(base, ".gvx_meta"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	two := shareMetaDirs("/m", []api.Share{{Path: "/a/b", Mode: "rw"}, {Path: "/a-b", Mode: "rw"}})
-	if len(two) != 2 || two["/a/b"] == two["/a-b"] {
-		t.Errorf("two shares = %v, want two directories", two)
+	one, err := shareMetaDirs(base, []api.Share{{Path: "/nix", Mode: "ro"}, {Path: "/home", Mode: "rw"}})
+	if err != nil || len(one) != 1 {
+		t.Fatalf("one share = %v, %v", one, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(one["/home"], ".gvx_meta")); err != nil || string(raw) != "old" {
+		t.Errorf("old metadata = %q, %v", raw, err)
+	}
+	two, err := shareMetaDirs(base, []api.Share{{Path: "/home", Mode: "rw"}, {Path: "/a/b", Mode: "rw"}, {Path: "/a-b", Mode: "rw"}})
+	if err != nil || two["/home"] != one["/home"] || two["/a/b"] == two["/a-b"] {
+		t.Errorf("three shares = %v, %v", two, err)
 	}
 	for _, dir := range two {
-		if !strings.HasPrefix(dir, "/m/") || strings.Count(dir, "/") != 2 {
-			t.Errorf("directory %q is not directly in /m", dir)
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() || filepath.Dir(dir) != base {
+			t.Errorf("directory %q: %v", dir, err)
 		}
 	}
 }

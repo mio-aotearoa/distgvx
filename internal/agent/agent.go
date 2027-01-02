@@ -10,15 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gfire-sigs/distgvx/internal/api"
@@ -34,6 +34,7 @@ type Config struct {
 	Container   string
 	Runtime     string // "gvx" or "host"
 	MaxProcs    int
+	TLS         *tls.Config // for an https coordinator; nil uses the system roots
 	Sandbox     SandboxConfig
 }
 
@@ -45,19 +46,20 @@ type Agent struct {
 	nodeID   string
 	instance string
 	sem      chan struct{}
-	running  atomic.Int64
 	total    atomic.Int64
-	lastPID  atomic.Int32
 
 	mu    sync.Mutex
 	procs map[int32]*agentProc // by cluster PID
 }
 
-// agentProc is one process that the coordinator gave to this agent and that
-// has not ended.
+// agentProc is one process that the coordinator gave to this agent. The agent
+// holds it until the coordinator accepted its exit report.
 type agentProc struct {
-	guestPID int32    // zero until the process started
-	signals  []string // signals that arrived before the start
+	info     api.Process // what a restarted coordinator needs; GuestPID is zero before the start
+	starting bool        // it has a slot, so it can no longer be canceled
+	ended    bool
+	signals  []string            // signals that arrived while it was starting
+	cancel   chan syscall.Signal // a fatal signal before it got a slot
 }
 
 // Run starts the node agent and blocks until ctx is canceled.
@@ -82,12 +84,12 @@ func Run(ctx context.Context, cfg Config) error {
 
 	// Resolve the coordinator before the sandbox lockdown. After lockdown the
 	// agent cannot read the resolver configuration, so every request reuses the
-	// resolved address.
-	addr, err := resolveAddr(ctx, coordinator)
+	// resolved addresses.
+	addrs, err := resolveAddrs(ctx, coordinator)
 	if err != nil {
 		return fmt.Errorf("resolve coordinator: %w", err)
 	}
-	client := newHTTPClient(addr, coordinator)
+	client := newHTTPClient(addrs, coordinator, cfg.TLS)
 
 	a := &Agent{
 		cfg:      cfg,
@@ -131,15 +133,40 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-runCtx.Done():
 		}
 	}()
-	go a.heartbeat(runCtx)
+	go a.heartbeat(runCtx, cancel)
 	err = a.poll(runCtx)
-	if errors.Is(context.Cause(runCtx), errSandboxStopped) {
-		return errSandboxStopped
+	if ctx.Err() == nil && runCtx.Err() != nil {
+		err = context.Cause(runCtx)
+	}
+	if !errors.Is(err, errReplaced) {
+		a.leave(err)
 	}
 	return err
 }
 
-var errSandboxStopped = errors.New("the sandbox stopped")
+var (
+	errSandboxStopped = errors.New("the sandbox stopped")
+	errReplaced       = errors.New("another agent took over this node and container name")
+)
+
+// leave tells the coordinator that this agent stops, so its processes fail at
+// once. Without it the coordinator waits for the node to come back.
+func (a *Agent) leave(cause error) {
+	var req api.LeaveRequest
+	if !errors.Is(cause, context.Canceled) {
+		req.Reason = cause.Error()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.do(ctx, http.MethodPost, "/v1/nodes/leave?"+a.identity(), req, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "distgvx node: leave: %v\n", err)
+	}
+}
+
+// identity is the query that names this agent.
+func (a *Agent) identity() string {
+	return url.Values{"node": {a.nodeID}, "instance": {a.instance}}.Encode()
+}
 
 // sandboxName turns name into a valid gvx container name and hostname: letters,
 // digits, dots and hyphens, at most 64 characters, starting with a letter or a
@@ -162,23 +189,30 @@ func sandboxName(name string) string {
 // register announces the container and returns its node ID, which depends only on
 // the name and the container and so stays the same when the agent registers again.
 func (a *Agent) register(ctx context.Context) (string, error) {
-	info := api.Node{
+	info := api.Registration{Node: api.Node{
 		Name:      a.cfg.Name,
 		Container: a.cfg.Container,
 		Instance:  a.instance,
-		LastPID:   a.lastPID.Load(),
+		MaxProcs:  a.cfg.MaxProcs,
 		Image:     a.cfg.Sandbox.Image,
 		Shares:    a.cfg.Sandbox.Shares,
-	}
+	}}
 	sandboxID, backend := a.rt.Info()
 	info.SandboxID = sandboxID
 	info.Backend = backend
 	var lastErr error
 	for attempt := 0; attempt < 60; attempt++ {
+		info.Processes = a.held()
 		var out api.Node
 		err := a.do(ctx, http.MethodPost, "/v1/nodes", info, &out)
 		if err == nil {
 			return out.ID, nil
+		}
+		if isStatus(err, http.StatusBadRequest) || isStatus(err, http.StatusUnauthorized) {
+			return "", fmt.Errorf("register with coordinator: %w", err)
+		}
+		if ctx.Err() == nil && (lastErr == nil || lastErr.Error() != err.Error()) {
+			fmt.Fprintf(os.Stderr, "distgvx node: register: %v; trying again\n", err)
 		}
 		lastErr = err
 		select {
@@ -190,20 +224,48 @@ func (a *Agent) register(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("register with coordinator: %w", lastErr)
 }
 
-func (a *Agent) heartbeat(ctx context.Context) {
-	tick := time.NewTicker(5 * time.Second)
+// held returns the processes that the coordinator must know about.
+func (a *Agent) held() []api.Process {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]api.Process, 0, len(a.procs))
+	for _, p := range a.procs {
+		out = append(out, p.info)
+	}
+	return out
+}
+
+// heartbeatEvery is a variable for the tests.
+var heartbeatEvery = 5 * time.Second
+
+func (a *Agent) heartbeat(ctx context.Context, stop context.CancelCauseFunc) {
+	tick := time.NewTicker(heartbeatEvery)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			hb := api.Heartbeat{Running: int(a.running.Load()), Total: int(a.total.Load())}
-			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := a.do(callCtx, http.MethodPost, "/v1/nodes/heartbeat?node="+url.QueryEscape(a.nodeID), hb, nil)
-			cancel()
-			if err != nil && !errors.Is(err, errNoContent) && ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "distgvx node: heartbeat: %v\n", err)
+		}
+		hb := api.Heartbeat{Total: int(a.total.Load())}
+		for _, p := range a.held() {
+			hb.Processes = append(hb.Processes, api.HeldProcess{PID: p.PID, GuestPID: p.GuestPID})
+		}
+		var reply api.HeartbeatReply
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := a.do(callCtx, http.MethodPost, "/v1/nodes/heartbeat?"+a.identity(), hb, &reply)
+		cancel()
+		switch {
+		case isStatus(err, http.StatusConflict):
+			stop(errReplaced)
+			return
+		case err != nil && ctx.Err() == nil:
+			fmt.Fprintf(os.Stderr, "distgvx node: heartbeat: %v\n", err)
+		}
+		for _, pid := range reply.Kill {
+			// An error only means that it just ended.
+			if a.signal(pid, "SIGKILL") == nil {
+				fmt.Fprintf(os.Stderr, "distgvx node: killed pid %d, which the coordinator gave up\n", pid)
 			}
 		}
 	}
@@ -216,7 +278,7 @@ func (a *Agent) poll(ctx context.Context) error {
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		var job api.Job
-		err := a.do(waitCtx, http.MethodGet, "/v1/jobs?node="+url.QueryEscape(a.nodeID)+"&wait=25s", nil, &job)
+		err := a.do(waitCtx, http.MethodGet, "/v1/jobs?wait=25s&"+a.identity(), nil, &job)
 		cancel()
 		if err != nil {
 			if errors.Is(err, errNoContent) {
@@ -225,10 +287,14 @@ func (a *Agent) poll(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if isStatus(err, http.StatusConflict) {
+				return errReplaced
+			}
 			fmt.Fprintf(os.Stderr, "distgvx node: poll: %v\n", err)
 			if isStatus(err, http.StatusNotFound) {
-				// The coordinator restarted and lost its node table. A failure
-				// is not final: to stop here would kill the live processes.
+				// The coordinator restarted. Registering gives it the live
+				// processes back. A failure is not final: to stop here would
+				// kill them.
 				if _, err := a.register(ctx); err == nil {
 					fmt.Fprintf(os.Stderr, "distgvx node: registered again as %s\n", a.nodeID)
 					continue
@@ -254,45 +320,71 @@ func (a *Agent) poll(ctx context.Context) error {
 		}
 		// Add the process here and not in exec, so a signal job that follows
 		// finds it.
+		p := &agentProc{
+			info: api.Process{
+				PID: job.PID, Argv: job.Argv, Env: job.Env, Dir: job.Dir, User: job.User,
+				Comm: job.Argv[0], StartedAt: time.Now(),
+			},
+			cancel: make(chan syscall.Signal, 1),
+		}
 		a.mu.Lock()
-		a.procs[job.PID] = &agentProc{}
+		_, dup := a.procs[job.PID]
+		if !dup {
+			a.procs[job.PID] = p
+		}
 		a.mu.Unlock()
-		a.lastPID.Store(max(a.lastPID.Load(), job.PID))
-		go a.exec(job)
+		if !dup { // the coordinator repeats a job when it is not sure
+			go a.exec(job, p)
+		}
 	}
 }
 
 // signal delivers a signal by cluster PID. The guest PID in the job can be
 // missing, because a signal can reach the coordinator before the start report.
-// A signal for a process that waits for its start is delivered after it.
-func (a *Agent) signal(pid int32, sig string) error {
+// Before the start, a signal that would end the process cancels it, and one
+// that arrives during the start is delivered after it.
+func (a *Agent) signal(pid int32, name string) error {
 	a.mu.Lock()
 	p, ok := a.procs[pid]
-	if !ok {
+	if !ok || p.ended {
 		a.mu.Unlock()
 		return errors.New("the process is not running")
 	}
-	if p.guestPID == 0 {
-		p.signals = append(p.signals, sig)
+	guestPID := p.info.GuestPID
+	if guestPID != 0 {
 		a.mu.Unlock()
+		return a.rt.Signal(guestPID, name)
+	}
+	defer a.mu.Unlock()
+	if p.starting {
+		p.signals = append(p.signals, name)
 		return nil
 	}
-	guestPID := p.guestPID
-	a.mu.Unlock()
-	return a.rt.Signal(guestPID, sig)
+	sig, ok := signalByName(name)
+	if !ok {
+		return fmt.Errorf("unknown signal %q", name)
+	}
+	switch sig {
+	case syscall.SIGKILL, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT:
+		select {
+		case p.cancel <- sig:
+		default: // already canceled
+		}
+	default:
+		p.signals = append(p.signals, name)
+	}
+	return nil
 }
 
 // setStarted records the guest PID and delivers the signals that waited for it.
-func (a *Agent) setStarted(pid, guestPID int32) {
+func (a *Agent) setStarted(pid, guestPID int32, p *agentProc) {
 	a.mu.Lock()
-	p, ok := a.procs[pid]
-	if !ok { // it already ended
-		a.mu.Unlock()
-		return
-	}
-	p.guestPID = guestPID
+	p.info.GuestPID = guestPID
 	signals := p.signals
 	p.signals = nil
+	if p.ended {
+		signals = nil
+	}
 	a.mu.Unlock()
 	for _, sig := range signals {
 		if err := a.rt.Signal(guestPID, sig); err != nil {
@@ -301,14 +393,33 @@ func (a *Agent) setStarted(pid, guestPID int32) {
 	}
 }
 
-func (a *Agent) exec(job api.Job) {
-	// One slot per live process, so -max-procs caps what runs at once. A process
-	// over the limit waits here and stays pending; the poll loop goes on, so
-	// signals still arrive. postExit gives the slot back.
-	a.sem <- struct{}{}
+// acquire waits for a slot: one per live process, so -max-procs caps what runs
+// at once. A process over the limit stays pending, and a fatal signal ends it
+// there. That signal is the result; zero means that the process may start.
+func (a *Agent) acquire(p *agentProc) syscall.Signal {
+	select {
+	case a.sem <- struct{}{}:
+	case sig := <-p.cancel:
+		return sig
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case sig := <-p.cancel:
+		<-a.sem
+		return sig
+	default:
+		p.starting = true
+		return 0
+	}
+}
 
+func (a *Agent) exec(job api.Job, p *agentProc) {
+	if sig := a.acquire(p); sig != 0 {
+		a.reportExit(job.PID, api.ExitReport{ExitCode: 128 + int(sig), Signal: int32(sig)})
+		return
+	}
 	a.total.Add(1)
-	a.running.Add(1)
 	sink := &logSink{a: a, pid: job.PID, done: make(chan struct{})}
 	go sink.loop()
 
@@ -322,279 +433,92 @@ func (a *Agent) exec(job api.Job) {
 	if !hasEnvKey(env, "PATH") {
 		env = append(env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
-	spec := ExecSpec{Argv: job.Argv, Env: env, Dir: job.Dir, User: job.User, Stdin: job.Stdin}
-	if job.PID <= maxProjectedPID {
-		spec.ProjectedPID = job.PID
+	spec := ExecSpec{
+		Argv: job.Argv, Env: env, Dir: job.Dir, User: job.User, Stdin: job.Stdin,
+		ProjectedPID: job.PID,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	guestPID, err := a.rt.Start(ctx, spec, sink)
+	guestPID, err := a.rt.Start(context.Background(), spec, sink)
 	if err != nil {
 		sink.Exit(127, 0, err.Error())
 		return
 	}
-	a.setStarted(job.PID, guestPID)
-	reportCtx, reportCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer reportCancel()
-	if err := a.do(reportCtx, http.MethodPost,
-		fmt.Sprintf("/v1/processes/%d/started", job.PID),
-		api.StartedReport{GuestPID: guestPID}, nil); err != nil && !errors.Is(err, errNoContent) {
+	a.setStarted(job.PID, guestPID, p)
+	// One try is enough: the next heartbeat carries the guest PID too.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.do(ctx, http.MethodPost, a.reportPath(job.PID, "started"),
+		api.StartedReport{GuestPID: guestPID}, nil); err != nil {
 		fmt.Fprintf(os.Stderr, "distgvx node: report start of pid %d: %v\n", job.PID, err)
 	}
 }
 
-// exitReportTries is how often postExit sends one exit report. With the pauses
-// between the tries this covers a coordinator outage of about a minute.
-const exitReportTries = 10
+// release marks a process as ended and gives its slot back. The reports follow
+// later, because they can take long.
+func (a *Agent) release(pid int32) {
+	a.mu.Lock()
+	if p, ok := a.procs[pid]; ok {
+		p.ended = true
+	}
+	a.mu.Unlock()
+	<-a.sem
+}
 
-func (a *Agent) postExit(pid int32, code int, sig int32, errText string) {
-	// The process is gone, so free its slot before the report, which can take
-	// long.
+// reportExit sends the exit report until the coordinator takes it, and then
+// forgets the process.
+func (a *Agent) reportExit(pid int32, rep api.ExitReport) {
+	d := delivery{a: a, pid: pid}
+	for !d.try(a.reportPath(pid, "exit"), rep) {
+		time.Sleep(retryPause)
+	}
 	a.mu.Lock()
 	delete(a.procs, pid)
 	a.mu.Unlock()
-	a.running.Add(-1)
-	<-a.sem
-
-	// Without this report the process stays "running" for ever, so try again
-	// when the coordinator cannot be reached. An answer that refuses the report
-	// is final: after a restart the coordinator does not know the PID.
-	rep := api.ExitReport{ExitCode: code, Signal: sig, Error: errText}
-	for try := 1; ; try++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := a.do(ctx, http.MethodPost, fmt.Sprintf("/v1/processes/%d/exit", pid), rep, nil)
-		cancel()
-		if err == nil || errors.Is(err, errNoContent) {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "distgvx node: report exit of pid %d: %v\n", pid, err)
-		var se *statusError
-		if try == exitReportTries || (errors.As(err, &se) && se.code < 500) {
-			return
-		}
-		time.Sleep(time.Duration(min(try, 8)) * time.Second)
-	}
 }
 
-// seqSink is a Sink that can use the write order of a sequenced output stream.
-type seqSink interface {
-	LogSeq(stream string, seq uint32, data []byte)
-}
-
-// logRecord passes one output record to a sink. A record with a sequence
-// number goes to LogSeq when the sink keeps order; every other sink gets the
-// plain stream call.
-func logRecord(sink Sink, stream string, seq uint32, data []byte) {
-	if seq != 0 {
-		if ss, ok := sink.(seqSink); ok {
-			ss.LogSeq(stream, seq, data)
-			return
-		}
-	}
-	sink.Log(stream, data)
+func (a *Agent) reportPath(pid int32, what string) string {
+	return fmt.Sprintf("/v1/processes/%d/%s?node=%s", pid, what, url.QueryEscape(a.nodeID))
 }
 
 const (
-	// reorderWait is how long a recorded gap in the output sequence waits for
-	// the missing records before the sink sends past it.
-	reorderWait = 250 * time.Millisecond
-	// maxReorderRecords bounds the records that wait for a missing one.
-	maxReorderRecords = 512
-	// maxLogPost bounds the output bytes of one request. The coordinator takes
-	// bodies up to 4 MiB, and base64 adds a third.
-	maxLogPost = 2 << 20
-	// maxProjectedPID is the highest PID that gvx can give a process
-	// (TasksLimit). A process above it keeps a local PID in its sandbox.
-	maxProjectedPID = 1 << 16
+	retryPause = time.Second
+	// unknownWindow is how long the coordinator may not know a process. After
+	// its restart that is normal until this agent has registered again.
+	unknownWindow = 30 * time.Second
 )
 
-// logSink batches output and sends it to the coordinator.
-//
-// stdout and stderr are two streams, so their records can reach the agent out
-// of order. When gvx numbers the writes (patch 0002), LogSeq puts the records
-// back in write order before they are sent.
-type logSink struct {
-	a    *Agent
-	pid  int32
-	mu   sync.Mutex
-	buf  []api.LogRecord
-	once sync.Once
-	done chan struct{}
-	// sendMu is held from taking records out of buf until they are sent, so
-	// two flushes cannot overtake each other.
-	sendMu sync.Mutex
-
-	// seq is true once a numbered record arrived. pending holds records that
-	// wait for the numbers below them; next is the number to send next.
-	seq      bool
-	pending  map[uint32]api.LogRecord
-	next     uint32
-	gapSince time.Time
-	// skipped holds the numbers that were given up as missing.
-	skipped map[uint32]bool
+// delivery sends the reports of one process.
+type delivery struct {
+	a       *Agent
+	pid     int32
+	unknown time.Time // since when the coordinator does not know the process
+	failing bool
 }
 
-func (s *logSink) loop() {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-s.done:
-			return
-		case <-tick.C:
-			s.flush()
-		}
-	}
-}
-
-func (s *logSink) Log(stream string, data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	s.mu.Lock()
-	s.buf = append(s.buf, api.LogRecord{Stream: stream, Data: data})
-	n := len(s.buf) + len(s.pending)
-	s.mu.Unlock()
-	if n >= 64 {
-		s.flush()
-	}
-}
-
-// LogSeq takes one numbered record. Records wait in map order until the
-// numbers below them arrive, so the coordinator sees the guest write order.
-func (s *logSink) LogSeq(stream string, seq uint32, data []byte) {
-	s.mu.Lock()
-	if !s.seq {
-		// Numbering starts at 1 for every process, so the sink starts
-		// there too, even when a later record arrives first.
-		s.seq = true
-		s.next = 1
-	}
-	if seq < s.next {
-		// Either a duplicate, or a record that came after its number was given
-		// up. The second is real output: send it late and not never.
-		if s.skipped[seq] {
-			delete(s.skipped, seq)
-			s.buf = append(s.buf, api.LogRecord{Stream: stream, Data: data})
-		}
-		s.mu.Unlock()
-		return
-	}
-	if s.pending == nil {
-		s.pending = make(map[uint32]api.LogRecord)
-	}
-	s.pending[seq] = api.LogRecord{Stream: stream, Data: data}
-	n := len(s.buf) + len(s.pending)
-	s.mu.Unlock()
-	if n >= 64 {
-		s.flush()
-	}
-}
-
-// collectOrderedLocked moves the records that can be sent now from pending to
-// buf, in sequence order. A missing number is skipped after reorderWait, so one
-// lost record cannot hold the rest for ever. force sends what is left.
-func (s *logSink) collectOrderedLocked(force bool) {
-	for {
-		if rec, ok := s.pending[s.next]; ok {
-			if len(rec.Data) > 0 {
-				s.buf = append(s.buf, rec)
-			}
-			delete(s.pending, s.next)
-			s.next++
-			s.gapSince = time.Time{}
-			continue
-		}
-		if len(s.pending) == 0 {
-			s.gapSince = time.Time{}
-			return
-		}
-		oldest := slices.Min(slices.Collect(maps.Keys(s.pending)))
-		if force || len(s.pending) >= maxReorderRecords ||
-			(!s.gapSince.IsZero() && time.Since(s.gapSince) >= reorderWait) {
-			if s.skipped == nil {
-				s.skipped = make(map[uint32]bool)
-			}
-			for seq := s.next; seq < oldest && len(s.skipped) < maxReorderRecords; seq++ {
-				s.skipped[seq] = true
-			}
-			rec := s.pending[oldest]
-			if len(rec.Data) > 0 {
-				s.buf = append(s.buf, rec)
-			}
-			delete(s.pending, oldest)
-			s.next = oldest + 1
-			s.gapSince = time.Time{}
-			continue
-		}
-		if s.gapSince.IsZero() {
-			s.gapSince = time.Now()
-		}
-		return
-	}
-}
-
-func (s *logSink) flush() {
-	s.flushWith(false)
-}
-
-func (s *logSink) flushWith(force bool) {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	s.mu.Lock()
-	if s.seq {
-		s.collectOrderedLocked(force)
-	}
-	if len(s.buf) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	recs := s.buf
-	s.buf = nil
-	s.mu.Unlock()
-	for _, batch := range splitRecords(recs, maxLogPost) {
-		s.send(batch)
-	}
-}
-
-// splitRecords cuts records into batches of at most limit data bytes each. A
-// record above the limit is cut into several records.
-func splitRecords(recs []api.LogRecord, limit int) [][]api.LogRecord {
-	var out [][]api.LogRecord
-	var batch []api.LogRecord
-	size := 0
-	for _, rec := range recs {
-		for part := range slices.Chunk(rec.Data, limit) {
-			if size+len(part) > limit {
-				out = append(out, batch)
-				batch, size = nil, 0
-			}
-			batch = append(batch, api.LogRecord{Stream: rec.Stream, Data: part})
-			size += len(part)
-		}
-	}
-	if len(batch) > 0 {
-		out = append(out, batch)
-	}
-	return out
-}
-
-func (s *logSink) send(recs []api.LogRecord) {
+// try sends one report and returns true when it is settled: taken, or refused
+// for good. False means that the same report must be sent again.
+func (d *delivery) try(path string, body any) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := s.a.do(ctx, http.MethodPost, fmt.Sprintf("/v1/processes/%d/logs", s.pid), recs, nil); err != nil && !errors.Is(err, errNoContent) {
-		fmt.Fprintf(os.Stderr, "distgvx node: send logs of pid %d: %v\n", s.pid, err)
+	err := d.a.do(ctx, http.MethodPost, path, body, nil)
+	if err == nil {
+		d.unknown, d.failing = time.Time{}, false
+		return true
 	}
-}
-
-// Exit sends the remaining output and the terminal status, then stops the flush
-// loop. It is safe to call from the runtime goroutine.
-func (s *logSink) Exit(code int, sig int32, errText string) {
-	s.once.Do(func() {
-		s.flushWith(true)
-		close(s.done)
-		s.a.postExit(s.pid, code, sig, errText)
-	})
+	if !d.failing {
+		d.failing = true
+		fmt.Fprintf(os.Stderr, "distgvx node: report of pid %d: %v\n", d.pid, err)
+	}
+	var se *statusError
+	switch {
+	case !errors.As(err, &se) || se.code >= 500:
+		return false
+	case se.code == http.StatusNotFound:
+		if d.unknown.IsZero() {
+			d.unknown = time.Now()
+		}
+		return time.Since(d.unknown) > unknownWindow
+	}
+	return true
 }
 
 func hasEnvKey(env []string, key string) bool {
@@ -606,6 +530,7 @@ func hasEnvKey(env []string, key string) bool {
 	return false
 }
 
+// errNoContent is an empty answer where the caller wants one: no job came.
 var errNoContent = errors.New("no content")
 
 // statusError is an error answer of the coordinator.
@@ -639,6 +564,7 @@ func (a *Agent) do(ctx context.Context, method, path string, in, out any) error 
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set(api.VersionHeader, strconv.Itoa(api.APIVersion))
 	if a.cfg.Token != "" {
 		req.Header.Set(api.TokenHeader, a.cfg.Token)
 	}
@@ -650,7 +576,10 @@ func (a *Agent) do(ctx context.Context, method, path string, in, out any) error 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	switch {
 	case resp.StatusCode == http.StatusNoContent:
-		return errNoContent
+		if out != nil {
+			return errNoContent
+		}
+		return nil
 	case resp.StatusCode >= 300:
 		var e api.Error
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
@@ -664,8 +593,8 @@ func (a *Agent) do(ctx context.Context, method, path string, in, out any) error 
 	return nil
 }
 
-// resolveAddr resolves the coordinator host once and returns ip:port.
-func resolveAddr(ctx context.Context, u *url.URL) (string, error) {
+// resolveAddrs resolves the coordinator host once and returns ip:port pairs.
+func resolveAddrs(ctx context.Context, u *url.URL) ([]string, error) {
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {
@@ -675,35 +604,46 @@ func resolveAddr(ctx context.Context, u *url.URL) (string, error) {
 			port = "80"
 		}
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return net.JoinHostPort(host, port), nil
+	ips := []string{host}
+	if net.ParseIP(host) == nil {
+		var err error
+		if ips, err = net.DefaultResolver.LookupHost(ctx, host); err != nil {
+			return nil, err
+		}
 	}
-	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
-	if err != nil {
-		return "", err
+	var addrs []string
+	for _, ip := range ips {
+		addrs = append(addrs, net.JoinHostPort(ip, port))
 	}
-	if len(addrs) == 0 {
-		return "", fmt.Errorf("no address for %s", host)
-	}
-	return net.JoinHostPort(addrs[0], port), nil
+	return addrs, nil
 }
 
-// newHTTPClient returns a client that always dials the pre-resolved address.
-func newHTTPClient(addr string, u *url.URL) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+// newHTTPClient returns a client that only dials the addresses resolved before
+// the lockdown, in order, until one answers.
+func newHTTPClient(addrs []string, u *url.URL, conf *tls.Config) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
+			var errs []error
+			for _, addr := range addrs {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				errs = append(errs, err)
+			}
+			return nil, errors.Join(errs...)
 		},
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
+		TLSClientConfig:     conf,
 	}
-	if u.Scheme == "https" {
+	if u.Scheme == "https" && conf == nil {
 		// Go reads the system roots at the first handshake. After the sandbox
 		// lockdown that can fail, so load them now.
 		if roots, err := x509.SystemCertPool(); err == nil {
 			tr.TLSClientConfig = &tls.Config{RootCAs: roots}
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: 0}
+	return &http.Client{Transport: tr}
 }

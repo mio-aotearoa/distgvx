@@ -2,6 +2,8 @@ package coord
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -13,9 +15,19 @@ import (
 // maxLogBytes bounds the ring buffer of one process.
 const maxLogBytes = 1 << 20
 
-// healthyWindow is how long a node may go without a heartbeat before the
-// coordinator stops placing new processes on it and fails its processes.
-const healthyWindow = 20 * time.Second
+const (
+	// healthyWindow is how long a node may go without a heartbeat before the
+	// coordinator stops placing new processes on it and calls its processes
+	// lost.
+	healthyWindow = 20 * time.Second
+	// lostWindow is how long a node may be silent before its processes fail.
+	lostWindow = 2 * time.Minute
+	// forgetWindow is how long a silent node stays in the registry.
+	forgetWindow = 24 * time.Hour
+	// maxMissed is how many heartbeats in a row may leave out a process that
+	// the node took. One or two can be older than the job.
+	maxMissed = 3
+)
 
 // maxFinished is how many finished processes stay in the table. Each one can
 // hold a full log ring, so without a limit the coordinator grows for ever.
@@ -27,10 +39,11 @@ const maxFinished = 1024
 type Store struct {
 	mu      sync.Mutex
 	token   string
+	epoch   string
 	started time.Time
 	nodes   map[string]*nodeState
 	procs   map[int32]*procState
-	nextPID int32
+	pids    pidAllocator
 	nextJob int64
 	picks   int
 }
@@ -43,18 +56,27 @@ type nodeState struct {
 type procState struct {
 	proc api.Process
 	logs *logBuf
-	// delivered is true once a node took the exec job.
+	// job is the exec job. It is dropped once the process started.
+	job api.Job
+	// delivered is true once a node took the exec job, and missed counts the
+	// heartbeats since then that do not name the process.
 	delivered bool
+	missed    int
+	// abandoned is true when the coordinator failed the process although its
+	// node may still run it. The node must kill it when it comes back.
+	abandoned bool
+	lastBatch int64 // highest output batch in logs
 }
 
 // New creates an empty store. token guards every request.
 func New(token string) *Store {
 	return &Store{
 		token:   token,
+		epoch:   rand.Text(),
 		started: time.Now(),
 		nodes:   make(map[string]*nodeState),
 		procs:   make(map[int32]*procState),
-		nextPID: 1000,
+		pids:    pidAllocator{next: minPID},
 	}
 }
 
@@ -70,31 +92,45 @@ func NodeID(name, container string) string {
 	return name + "/" + container
 }
 
+var (
+	errNoNodeID    = errors.New("node is required")
+	errUnknownNode = errors.New("unknown node")
+	// errInstance answers an agent whose name belongs to another agent.
+	errInstance = errors.New("another agent uses this node and container name")
+)
+
 // Register adds or refreshes a container. The key is derived from the node name
-// and the container name, so a restarting agent keeps its identity and its
-// running count resets.
+// and the container name, so a restarting agent keeps its identity.
 //
-// A new Instance under a known key is a new agent process with a new sandbox,
-// so every process that the old one took is gone and fails here. Jobs that are
-// still queued go to the new agent. The same Instance is a live agent that
-// registers again, for example after a coordinator restart.
-func (s *Store) Register(n api.Node) api.Node {
+// A new Instance under a known key is a new agent process with a new sandbox.
+// It is refused while the old agent still sends heartbeats, because two agents
+// with one name would steal each other's jobs. Otherwise every process that the
+// old one took is gone and fails here, and jobs that are still queued go to the
+// new agent. The same Instance is a live agent that registers again.
+//
+// live are the processes that the agent holds. The ones that are not in the
+// table come from before a coordinator restart and are added again.
+func (s *Store) Register(n api.Node, live []api.Process) (api.Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if n.Name == "" {
-		n.Name = n.ID
-	}
 	if n.Container == "" {
 		n.Container = api.DefaultContainer
 	}
 	id := NodeID(n.Name, n.Container)
-	n.ID = id
 	now := time.Now()
-	// After a coordinator restart the nodes still run processes with PIDs of
-	// the old table. Continue above them.
-	s.nextPID = max(s.nextPID, n.LastPID)
-	if st, ok := s.nodes[id]; ok {
+	n.ID = id
+	n.StartedAt = now
+	n.LastSeen = now
+	n.Healthy = true
+	st, ok := s.nodes[id]
+	if !ok {
+		st = &nodeState{jobs: make(chan api.Job, 128)}
+		s.nodes[id] = st
+	} else {
 		if n.Instance != st.node.Instance {
+			if now.Sub(st.node.LastSeen) <= healthyWindow {
+				return api.Node{}, errInstance
+			}
 			for _, ps := range s.procs {
 				if ps.proc.NodeID == id && ps.delivered && !ps.proc.Done() {
 					s.failLocked(ps, now, fmt.Sprintf("node %s restarted; the sandbox died with it", n.Name))
@@ -102,45 +138,151 @@ func (s *Store) Register(n api.Node) api.Node {
 			}
 		}
 		n.StartedAt = st.node.StartedAt
-		n.LastSeen = now
-		n.Healthy = true
-		st.node = n
-		return n
 	}
-	n.StartedAt = now
-	n.LastSeen = now
-	n.Healthy = true
-	s.nodes[id] = &nodeState{node: n, jobs: make(chan api.Job, 128)}
-	return n
+	st.node = n
+	for _, p := range live {
+		s.adoptLocked(st, p)
+	}
+	return n, nil
 }
 
-// Heartbeat records live counters from a node.
-func (s *Store) Heartbeat(id string, hb api.Heartbeat) bool {
+// adoptLocked adds a process that a node holds and that is not in the table.
+// Its earlier output went away with the old coordinator.
+func (s *Store) adoptLocked(st *nodeState, p api.Process) {
+	if _, ok := s.procs[p.PID]; ok || p.PID <= 0 {
+		return
+	}
+	p.Node, p.NodeID, p.Container = st.node.Name, st.node.ID, st.node.Container
+	p.State = api.StatePending
+	if p.GuestPID != 0 {
+		p.State = api.StateRunning
+	}
+	p.EndedAt = nil
+	p.LogBytes = 0
+	ps := &procState{proc: p, logs: newLogBuf(maxLogBytes), delivered: true}
+	ps.logs.add([]api.LogRecord{{
+		Stream: api.StreamSystem,
+		Data:   []byte("the coordinator restarted; its log starts again here\n"),
+	}})
+	s.procs[p.PID] = ps
+	s.pids.skipTo(p.PID)
+}
+
+// Leave removes a container whose agent stops. Its sandbox stops with it, so
+// its processes fail at once and not after the lost window.
+func (s *Store) Leave(id, instance, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	st, err := s.nodeLocked(id, instance)
+	if err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("node %s stopped", st.node.Name)
+	if reason != "" {
+		msg += ": " + reason
+	}
+	now := time.Now()
+	for _, ps := range s.procs {
+		if ps.proc.NodeID == id && !ps.proc.Done() {
+			s.failLocked(ps, now, msg)
+		}
+	}
+	delete(s.nodes, id)
+	return nil
+}
+
+// nodeLocked returns a container when instance is the agent that owns it.
+func (s *Store) nodeLocked(id, instance string) (*nodeState, error) {
+	if id == "" {
+		return nil, errNoNodeID
+	}
 	st, ok := s.nodes[id]
 	if !ok {
-		return false
+		return nil, errUnknownNode
 	}
-	st.node.LastSeen = time.Now()
-	st.node.Running = hb.Running
+	if st.node.Instance != instance {
+		return nil, errInstance
+	}
+	return st, nil
+}
+
+// Heartbeat records that a node is alive and compares the processes that it
+// holds with the table:
+//
+//   - A lost process that the node holds is running again.
+//   - A process that the node holds but that the table gave up is in the kill
+//     list of the answer.
+//   - A process that the node took but does not name is gone. It starts again
+//     when the job was lost on the way, and fails when it had started.
+func (s *Store) Heartbeat(id, instance string, hb api.Heartbeat) (api.HeartbeatReply, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.nodeLocked(id, instance)
+	if err != nil {
+		return api.HeartbeatReply{}, err
+	}
+	now := time.Now()
+	st.node.LastSeen = now
 	st.node.Total = hb.Total
-	st.node.Healthy = true
-	return true
+	var reply api.HeartbeatReply
+	held := make(map[int32]bool)
+	for _, h := range hb.Processes {
+		ps, ok := s.procs[h.PID]
+		if !ok || ps.proc.NodeID != id || ps.abandoned {
+			reply.Kill = append(reply.Kill, h.PID)
+			continue
+		}
+		held[h.PID] = true
+		ps.missed = 0
+		if h.GuestPID != 0 {
+			s.startedLocked(ps, h.GuestPID)
+		} else if ps.proc.State == api.StateLost {
+			ps.proc.State = api.StatePending
+		}
+	}
+	for pid, ps := range s.procs {
+		if ps.proc.NodeID != id || !ps.delivered || ps.proc.Done() || held[pid] {
+			continue
+		}
+		if ps.missed++; ps.missed < maxMissed {
+			continue
+		}
+		if ps.proc.GuestPID == 0 && ps.job.Kind != "" {
+			ps.proc.State = api.StatePending
+			ps.delivered = false
+			s.enqueueLocked(st, ps.job)
+			continue
+		}
+		s.failLocked(ps, now, fmt.Sprintf("node %s no longer has the process", st.node.Name))
+	}
+	return reply, nil
 }
 
 // Nodes returns a snapshot of the registry, sorted by ID.
 func (s *Store) Nodes() []api.Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	live := s.liveLocked()
 	out := make([]api.Node, 0, len(s.nodes))
 	for _, st := range s.nodes {
 		n := st.node
+		n.Running = live[n.ID]
 		n.Healthy = time.Since(n.LastSeen) <= healthyWindow
 		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// liveLocked counts the unfinished processes of every container.
+func (s *Store) liveLocked() map[string]int {
+	live := make(map[string]int)
+	for _, ps := range s.procs {
+		if !ps.proc.Done() {
+			live[ps.proc.NodeID]++
+		}
+	}
+	return live
 }
 
 // Shares returns the union of the share lists that the nodes reported, with the
@@ -180,9 +322,12 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 		return api.Process{}, err
 	}
 	st := s.nodes[id]
-	s.nextPID++
+	pid, err := s.pids.alloc(func(pid int32) bool { _, used := s.procs[pid]; return used })
+	if err != nil {
+		return api.Process{}, err
+	}
 	p := api.Process{
-		PID:       s.nextPID,
+		PID:       pid,
 		Node:      st.node.Name,
 		NodeID:    id,
 		Container: st.node.Container,
@@ -196,7 +341,7 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 	}
 	ps := &procState{proc: p, logs: newLogBuf(maxLogBytes)}
 	s.procs[p.PID] = ps
-	s.enqueueLocked(st, api.Job{
+	ps.job = api.Job{
 		Kind:  api.JobExec,
 		PID:   p.PID,
 		Argv:  p.Argv,
@@ -204,19 +349,16 @@ func (s *Store) Start(req api.StartRequest) (api.Process, error) {
 		Dir:   p.Dir,
 		User:  p.User,
 		Stdin: append([]byte(nil), req.Stdin...),
-	})
+	}
+	s.enqueueLocked(st, ps.job)
 	// Return the stored process, not the copy above: a full queue fails it at
 	// once, and the caller must see that state.
 	return ps.proc, nil
 }
 
 // pickLocked chooses a container: an explicit node name or container ID wins,
-// otherwise the healthy container with the fewest running processes, round
-// robin on ties. An empty container name means "any container".
-//
-// The load is the larger of the last heartbeat count and the unfinished
-// processes in the table. The heartbeat alone is up to 5 s old, so a burst of
-// starts would all land on one container.
+// otherwise the healthy container with the smallest part of its -max-procs in
+// use, round robin on ties. An empty container name means "any container".
 func (s *Store) pickLocked(want, container string) (string, error) {
 	now := time.Now()
 	var candidates []string
@@ -255,18 +397,13 @@ func (s *Store) pickLocked(want, container string) (string, error) {
 		return "", errNoNode
 	}
 	sort.Strings(candidates)
-	live := make(map[string]int)
-	for _, ps := range s.procs {
-		if !ps.proc.Done() {
-			live[ps.proc.NodeID]++
-		}
-	}
-	best := -1
+	live := s.liveLocked()
+	best := 0.0
 	var ties []string
 	for _, id := range candidates {
-		load := max(live[id], s.nodes[id].node.Running)
+		load := float64(live[id]) / float64(max(s.nodes[id].node.MaxProcs, 1))
 		switch {
-		case best < 0 || load < best:
+		case len(ties) == 0 || load < best:
 			best = load
 			ties = []string{id}
 		case load == best:
@@ -278,11 +415,13 @@ func (s *Store) pickLocked(want, container string) (string, error) {
 	return pick, nil
 }
 
-func (s *Store) enqueueLocked(st *nodeState, job api.Job) {
+// enqueueLocked reports whether the queue had room.
+func (s *Store) enqueueLocked(st *nodeState, job api.Job) bool {
 	s.nextJob++
 	job.ID = s.nextJob
 	select {
 	case st.jobs <- job:
+		return true
 	default:
 		// A node that cannot keep up misses the job rather than blocking the
 		// whole coordinator, so the process is failed here instead of waiting
@@ -292,35 +431,41 @@ func (s *Store) enqueueLocked(st *nodeState, job api.Job) {
 				s.failLocked(ps, time.Now(), "node queue is full")
 			}
 		}
+		return false
 	}
 }
 
-// Reap fails processes that can never finish: processes placed on a node that
-// went down, because the sandbox died with the node. It also drops jobs that
-// are still queued for a node that is down, and the oldest finished processes
-// above maxFinished. It is safe to call it often.
+// Reap updates the processes of silent nodes. First they are lost: the node may
+// only have a network problem. After lostWindow they fail, and the node gets
+// the order to kill them if it ever comes back. A process that the node never
+// took fails at once. Reap also forgets old nodes and the oldest finished
+// processes above maxFinished. It is safe to call it often.
 func (s *Store) Reap() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	down := make(map[string]bool)
+	silent := make(map[string]time.Duration)
 	for id, st := range s.nodes {
-		if now.Sub(st.node.LastSeen) > healthyWindow {
-			down[id] = true
+		if d := now.Sub(st.node.LastSeen); d > healthyWindow {
+			silent[id] = d
 		}
 	}
 	for _, ps := range s.procs {
-		if ps.proc.Done() {
+		d, down := silent[ps.proc.NodeID]
+		if !down || ps.proc.Done() {
 			continue
 		}
 		switch {
-		case down[ps.proc.NodeID] && ps.proc.State == api.StatePending:
+		case !ps.delivered:
 			s.failLocked(ps, now, fmt.Sprintf("node %s went down before the process started", ps.proc.Node))
-		case down[ps.proc.NodeID]:
-			s.failLocked(ps, now, fmt.Sprintf("node %s went down; the sandbox died with it", ps.proc.Node))
+		case d > lostWindow:
+			s.failLocked(ps, now, fmt.Sprintf("node %s went down", ps.proc.Node))
+			ps.abandoned = true
+		default:
+			ps.proc.State = api.StateLost
 		}
 	}
-	for id := range down {
+	for id, d := range silent {
 		st := s.nodes[id]
 	drain:
 		for {
@@ -330,12 +475,15 @@ func (s *Store) Reap() {
 				break drain
 			}
 		}
+		if d > forgetWindow {
+			delete(s.nodes, id)
+		}
 	}
 	s.pruneLocked()
 }
 
 // pruneLocked forgets the processes that finished first when more than
-// maxFinished are in the table. Their PIDs are not used again.
+// maxFinished are in the table.
 func (s *Store) pruneLocked() {
 	var done []*procState
 	for _, ps := range s.procs {
@@ -356,20 +504,31 @@ func (s *Store) failLocked(ps *procState, now time.Time, msg string) {
 	ps.proc.State = api.StateFailed
 	ps.proc.Error = msg
 	ps.proc.EndedAt = &now
+	ps.job = api.Job{}
 	ps.logs.finish()
 }
 
 // WaitJob blocks until a job is available for the node or ctx is done.
-func (s *Store) WaitJob(ctx context.Context, nodeID string) (api.Job, error) {
+func (s *Store) WaitJob(ctx context.Context, nodeID, instance string) (api.Job, error) {
 	s.mu.Lock()
-	st, ok := s.nodes[nodeID]
+	st, err := s.nodeLocked(nodeID, instance)
 	s.mu.Unlock()
-	if !ok {
-		return api.Job{}, fmt.Errorf("unknown node %q", nodeID)
+	if err != nil {
+		return api.Job{}, err
 	}
 	select {
 	case job := <-st.jobs:
-		s.setDelivered(job)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if st.node.Instance != instance {
+			// A new agent took over while this one waited.
+			s.enqueueLocked(st, job)
+			return api.Job{}, errInstance
+		}
+		if ps, ok := s.procs[job.PID]; ok && job.Kind == api.JobExec {
+			ps.delivered = true
+			ps.missed = 0
+		}
 		return job, nil
 	case <-ctx.Done():
 		return api.Job{}, ctx.Err()
@@ -394,17 +553,6 @@ func (s *Store) Requeue(nodeID string, job api.Job) {
 	}
 }
 
-func (s *Store) setDelivered(job api.Job) {
-	if job.Kind != api.JobExec {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ps, ok := s.procs[job.PID]; ok {
-		ps.delivered = true
-	}
-}
-
 // Signal queues a POSIX signal for a running process.
 func (s *Store) Signal(pid int32, sig string) error {
 	if sig == "" {
@@ -420,15 +568,17 @@ func (s *Store) Signal(pid int32, sig string) error {
 		return fmt.Errorf("pid %d is not running", pid)
 	}
 	st, ok := s.nodes[ps.proc.NodeID]
-	if !ok {
-		return fmt.Errorf("pid %d has no live node", pid)
+	if !ok || ps.proc.State == api.StateLost {
+		return fmt.Errorf("pid %d: node %s does not answer", pid, ps.proc.Node)
 	}
-	s.enqueueLocked(st, api.Job{
+	if !s.enqueueLocked(st, api.Job{
 		Kind:     api.JobSignal,
 		PID:      pid,
 		GuestPID: ps.proc.GuestPID,
 		Signal:   sig,
-	})
+	}) {
+		return fmt.Errorf("pid %d: node queue is full", pid)
+	}
 	return nil
 }
 
@@ -442,11 +592,16 @@ func (s *Store) Started(pid, guestPID int32) bool {
 	if !ok {
 		return false
 	}
+	s.startedLocked(ps, guestPID)
+	return true
+}
+
+func (s *Store) startedLocked(ps *procState, guestPID int32) {
 	ps.proc.GuestPID = guestPID
+	ps.job = api.Job{}
 	if !ps.proc.Done() {
 		ps.proc.State = api.StateRunning
 	}
-	return true
 }
 
 // Exit records the terminal state of a process. The first terminal state wins,
@@ -477,24 +632,32 @@ func (s *Store) Exit(pid int32, rep api.ExitReport) bool {
 	default:
 		ps.proc.State = api.StateExited
 	}
+	ps.job = api.Job{}
 	ps.logs.finish()
 	return true
 }
 
-// AppendLog adds output to the ring of a process.
-func (s *Store) AppendLog(pid int32, recs []api.LogRecord) {
+// AppendLog adds output to the ring of a process. The agent numbers its batches
+// from 1 and sends one again when it got no answer, so a batch that is already
+// in the ring is dropped. Batch 0 is never dropped.
+func (s *Store) AppendLog(pid int32, batch int64, recs []api.LogRecord) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	ps, ok := s.procs[pid]
-	s.mu.Unlock()
-	if !ok || len(recs) == 0 {
-		return
+	if !ok {
+		return false
+	}
+	if batch != 0 {
+		if batch <= ps.lastBatch {
+			return true
+		}
+		ps.lastBatch = batch
 	}
 	ps.logs.add(recs)
-	s.mu.Lock()
-	if cur, ok := s.procs[pid]; ok {
-		cur.proc.LogBytes += int64(recordBytes(recs))
+	for _, r := range recs {
+		ps.proc.LogBytes += int64(len(r.Data))
 	}
-	s.mu.Unlock()
+	return true
 }
 
 // Logs returns buffered output from index from, optionally waiting for more.
@@ -524,6 +687,7 @@ func (s *Store) Logs(ctx context.Context, pid int32, from int, wait bool) (api.L
 		Signal:   p.Signal,
 		Error:    p.Error,
 		Done:     p.Done(),
+		Epoch:    s.epoch,
 	}, nil
 }
 
@@ -561,13 +725,11 @@ func (s *Store) Cluster(coordinator string) api.ClusterInfo {
 	}
 }
 
-func recordBytes(recs []api.LogRecord) int {
-	n := 0
-	for _, r := range recs {
-		n += len(r.Data)
-	}
-	return n
-}
+// recordOverhead is added to the size of every record, so that many tiny ones
+// cannot make the ring or a JSON page much larger than maxLogBytes.
+const recordOverhead = 64
+
+func recordCost(r api.LogRecord) int { return len(r.Data) + recordOverhead }
 
 // logBuf is a bounded ring of log records with a change notification.
 type logBuf struct {
@@ -586,10 +748,10 @@ func (b *logBuf) add(recs []api.LogRecord) {
 	b.mu.Lock()
 	b.recs = append(b.recs, recs...)
 	for _, r := range recs {
-		b.bytes += len(r.Data)
+		b.bytes += recordCost(r)
 	}
 	for b.bytes > b.max && len(b.recs) > 1 {
-		b.bytes -= len(b.recs[0].Data)
+		b.bytes -= recordCost(b.recs[0])
 		b.recs[0] = api.LogRecord{} // release the data; the array lives on
 		b.recs = b.recs[1:]
 		b.base++

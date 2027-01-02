@@ -112,6 +112,24 @@ in
       description = "File that holds the cluster token on this Mac.";
     };
 
+    tls = {
+      certFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM certificate of the coordinator. It serves https when this is set.";
+      };
+      keyFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM key of certFile. Use a path outside the Nix store.";
+      };
+      caFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM file with the CA that this node trusts for an https coordinatorUrl. Null means the system roots.";
+      };
+    };
+
     node = {
       name = lib.mkOption {
         type = types.str;
@@ -216,6 +234,10 @@ in
         assertion = cfg.token != "" || cfg.role == "node" || cfg.tokenFile != "";
         message = "services.distgvx: the coordinator needs a token or a token file";
       }
+      {
+        assertion = (cfg.tls.certFile == null) == (cfg.tls.keyFile == null);
+        message = "services.distgvx: tls.certFile and tls.keyFile go together";
+      }
     ];
 
     environment.systemPackages = [ cfg.package ];
@@ -242,14 +264,24 @@ in
     ) cfg.shares.writable;
 
     launchd.daemons.distgvx-coordinator = lib.mkIf (cfg.role == "coordinator") {
-      command = lib.escapeShellArgs ([
-        "${cfg.package}/bin/distgvx"
-        "serve"
-        "-listen"
-        cfg.listen
-        "-token-file-out"
-        cfg.tokenFile
-      ]);
+      command = lib.escapeShellArgs (
+        [
+          "${cfg.package}/bin/distgvx"
+          "serve"
+          "-listen"
+          cfg.listen
+          "-token-file-out"
+          cfg.tokenFile
+          "-pid-file"
+          "/var/db/distgvx/next-pid"
+        ]
+        ++ lib.optionals (cfg.tls.certFile != null) [
+          "-tls-cert"
+          cfg.tls.certFile
+          "-tls-key"
+          cfg.tls.keyFile
+        ]
+      );
       # Not an argument: every local user can read those with ps.
       environment = lib.mkIf (cfg.token != "") { DISTGVX_TOKEN = cfg.token; };
       serviceConfig = {
@@ -288,6 +320,10 @@ in
         ++ lib.optionals (cfg.token == "") [
           "-token-file"
           cfg.tokenFile
+        ]
+        ++ lib.optionals (cfg.tls.caFile != null) [
+          "-ca-file"
+          cfg.tls.caFile
         ]
         ++ cfg.node.shares
       );

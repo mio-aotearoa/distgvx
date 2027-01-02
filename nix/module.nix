@@ -82,8 +82,8 @@ in
       default = false;
       description = ''
         Open the coordinator port of `listen` in the firewall. Nodes on other
-        machines need it. The API is plain HTTP with a shared token, so open it
-        only on a trusted network.
+        machines need it. Without `tls` the token crosses the network in plain
+        text, so open it only on a trusted network then.
       '';
     };
 
@@ -105,12 +105,30 @@ in
 
     tokenFile = lib.mkOption {
       type = types.str;
-      default = "/run/distgvx/token";
+      default = "/var/lib/distgvx/token";
       description = ''
         File that holds the cluster token on this machine. The coordinator uses
-        the token in it, or writes a new one when the file does not exist. /run
-        is empty after a boot, so use a path on disk for a permanent token.
+        the token in it, or writes a new one when the file does not exist. Copy
+        it to the same path on every node.
       '';
+    };
+
+    tls = {
+      certFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM certificate of the coordinator. It serves https when this is set.";
+      };
+      keyFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM key of certFile. Use a path outside the Nix store.";
+      };
+      caFile = lib.mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PEM file with the CA that this node trusts for an https coordinatorUrl. Null means the system roots.";
+      };
     };
 
     node = {
@@ -220,13 +238,30 @@ in
 
     nfsServer = {
       enable = lib.mkEnableOption "the NFS server for the shared paths (coordinator only)";
+      clients = lib.mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "10.0.0.0/24" ];
+        description = ''
+          Machines that may mount the shares: host names, addresses or networks.
+          Root on a client is root on the writable shares, because the node
+          agents run as root, so list only the nodes.
+        '';
+      };
       exports = lib.mkOption {
         type = types.str;
-        default = ''
-          /nix *(ro,no_subtree_check,crossmnt)
-          /srv/home *(rw,no_subtree_check,no_root_squash)
-          /srv/workspace *(rw,no_subtree_check,no_root_squash)
-        '';
+        default =
+          let
+            export =
+              path: options:
+              "${path} ${lib.concatMapStringsSep " " (c: "${c}(${options})") cfg.nfsServer.clients}\n";
+          in
+          lib.optionalString (cfg.nfsServer.clients != [ ]) (
+            export "/nix" "ro,no_subtree_check,crossmnt"
+            + export "/srv/home" "rw,no_subtree_check,no_root_squash"
+            + export "/srv/workspace" "rw,no_subtree_check,no_root_squash"
+          );
+        defaultText = lib.literalMD "`/nix` read-only, `/srv/home` and `/srv/workspace` read-write, for `clients`";
         description = "Contents of /etc/exports.";
       };
     };
@@ -245,6 +280,14 @@ in
       {
         assertion = cfg.token != "" || cfg.role == "node" || cfg.tokenFile != "";
         message = "services.distgvx: the coordinator needs a token or a token file";
+      }
+      {
+        assertion = !cfg.nfsServer.enable || cfg.nfsServer.exports != "";
+        message = "services.distgvx: set nfsServer.clients to the machines that may mount the shares";
+      }
+      {
+        assertion = (cfg.tls.certFile == null) == (cfg.tls.keyFile == null);
+        message = "services.distgvx: tls.certFile and tls.keyFile go together";
       }
     ];
 
@@ -294,17 +337,46 @@ in
       # Not an argument: every local user can read those in /proc.
       environment = lib.mkIf (cfg.token != "") tokenEnvironment;
       serviceConfig = {
-        ExecStart = utils.escapeSystemdExecArgs [
-          "${cfg.package}/bin/distgvx"
-          "serve"
-          "-listen"
-          cfg.listen
-          "-token-file-out"
-          cfg.tokenFile
+        ExecStart = utils.escapeSystemdExecArgs (
+          [
+            "${cfg.package}/bin/distgvx"
+            "serve"
+            "-listen"
+            cfg.listen
+            "-token-file-out"
+            cfg.tokenFile
+            "-pid-file"
+            "/var/lib/distgvx/next-pid"
+          ]
+          ++ lib.optionals (cfg.tls.certFile != null) [
+            "-tls-cert"
+            cfg.tls.certFile
+            "-tls-key"
+            cfg.tls.keyFile
+          ]
+        );
+        StateDirectory = "distgvx";
+        # The coordinator only serves HTTP and writes its state directory and
+        # the token file.
+        ProtectSystem = "strict";
+        ReadWritePaths = [ "-${builtins.dirOf cfg.tokenFile}" ];
+        ProtectHome = "read-only";
+        PrivateTmp = true;
+        PrivateDevices = true;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
         ];
-        RuntimeDirectory = "distgvx";
-        # Keep the generated token over a service restart.
-        RuntimeDirectoryPreserve = true;
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
         Restart = "on-failure";
         RestartSec = 2;
         DynamicUser = false;
@@ -348,6 +420,10 @@ in
           ++ lib.optionals (cfg.token == "") [
             "-token-file"
             cfg.tokenFile
+          ]
+          ++ lib.optionals (cfg.tls.caFile != null) [
+            "-ca-file"
+            cfg.tls.caFile
           ]
           ++ cfg.node.shares
         );

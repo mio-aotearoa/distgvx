@@ -4,12 +4,17 @@ package api
 
 import "time"
 
-// APIVersion changes when a field changes meaning. /healthz and /v1/cluster
-// report it; nothing enforces a match.
-const APIVersion = 1
+// APIVersion changes when the wire format changes. Every request except
+// /healthz carries it in VersionHeader, and the coordinator refuses another
+// version, so an old binary gets a clear error instead of odd behaviour.
+const APIVersion = 2
 
-// TokenHeader carries the cluster token on every request except /healthz.
-const TokenHeader = "X-Distgvx-Token"
+const (
+	// TokenHeader carries the cluster token on every request except /healthz.
+	TokenHeader = "X-Distgvx-Token"
+	// VersionHeader carries APIVersion.
+	VersionHeader = "X-Distgvx-Api-Version"
+)
 
 // Share is one path that every node exposes at the same absolute path. Mode is
 // "ro" or "rw".
@@ -36,22 +41,30 @@ type Node struct {
 	Shares    []Share   `json:"shares,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	LastSeen  time.Time `json:"last_seen"`
-	Running   int       `json:"running"`
+	MaxProcs  int       `json:"max_procs,omitempty"`
+	Running   int       `json:"running"` // unfinished processes, from the process table
 	Total     int       `json:"total"`
 	Healthy   bool      `json:"healthy"`
 	// Instance is a random value that an agent picks when it starts. It tells
-	// an agent that registers again from a new agent with the same name.
+	// an agent that registers again from another agent with the same name.
 	Instance string `json:"instance,omitempty"`
-	// LastPID is the highest cluster PID that the agent has run. A restarted
-	// coordinator allocates above it.
-	LastPID int32 `json:"last_pid,omitempty"`
 }
 
-// Process states. The coordinator moves a process through these states in
-// order; a process never goes back to an earlier state.
+// Registration announces a container. Processes are the ones that the agent
+// still holds, so a restarted coordinator can put them back in its table.
+type Registration struct {
+	Node
+	Processes []Process `json:"processes,omitempty"`
+}
+
+// Process states. A process goes from pending to running to one of the
+// terminal states exited, killed and failed, and a terminal state is final.
+// Lost means that its node is silent: the process may still run. It goes back
+// to running when the node returns, and to failed when the node stays away.
 const (
 	StatePending = "pending"
 	StateRunning = "running"
+	StateLost    = "lost"
 	StateExited  = "exited"
 	StateKilled  = "killed"
 	StateFailed  = "failed"
@@ -144,6 +157,9 @@ type LogPage struct {
 	Signal   int32       `json:"signal,omitempty"`
 	Error    string      `json:"error,omitempty"`
 	Done     bool        `json:"done"`
+	// Epoch identifies the run of the coordinator that numbered the records. A
+	// reader that sees it change must start again from index 0.
+	Epoch string `json:"epoch"`
 }
 
 // StartedReport tells the coordinator the guest PID of a started process.
@@ -164,10 +180,28 @@ type SignalRequest struct {
 	Signal string `json:"signal"`
 }
 
-// Heartbeat carries live counters from a node.
+// Heartbeat tells the coordinator which processes a node holds: every one whose
+// exit report the coordinator has not accepted.
 type Heartbeat struct {
-	Running int `json:"running"`
-	Total   int `json:"total"`
+	Total     int           `json:"total"`
+	Processes []HeldProcess `json:"processes,omitempty"`
+}
+
+// HeldProcess is one process in a heartbeat. GuestPID is zero before the start.
+type HeldProcess struct {
+	PID      int32 `json:"pid"`
+	GuestPID int32 `json:"guest_pid,omitempty"`
+}
+
+// HeartbeatReply lists the processes that the node must kill, because the
+// coordinator gave them up while the node was silent.
+type HeartbeatReply struct {
+	Kill []int32 `json:"kill,omitempty"`
+}
+
+// LeaveRequest is the last message of an agent that stops.
+type LeaveRequest struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 // ClusterInfo is the read-only description of the cluster that the CLI prints.

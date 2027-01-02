@@ -49,8 +49,9 @@ declarative reconciliation. One `run` is one process, tracked until it exits.
   one container and `run -node n1` targets any container of machine n1.
 * The coordinator places a process and allocates its cluster PID. The node
   reports the guest PID, output and exit status back.
-* Placement is "fewest running processes, round robin on ties", over all
-  healthy containers, with `-node` and `-container` overrides. The coordinator
+* Placement goes to the healthy container with the smallest part of its
+  `-max-procs` in use, round robin on ties, with `-node` and `-container`
+  overrides. The coordinator
   holds the whole table, as Sprite's centralized idle-host database did; the
   survey notes that this scales to hundreds of machines.
 
@@ -67,26 +68,36 @@ State, all in one mutex-guarded struct (`internal/coord`):
 
 Rules:
 
-* A PID is allocated once, by the coordinator, and never reused. It is the
-  cluster's home node identity for that process, in the Sprite sense.
-* A container older than 20 s without a heartbeat is not a placement candidate.
+* The coordinator allocates the PIDs and goes around between 1001 and 65535. It
+  skips every PID in the table, which includes the last finished processes. With
+  `-pid-file` the counter survives a restart.
+* The agent holds a process until the coordinator accepted its exit report, and
+  every heartbeat (5 s) names the processes that it holds. The coordinator
+  compares that list with its table (`Store.Heartbeat`): it repeats a job that
+  got lost, fails a process that is gone, and tells the node to kill one that it
+  gave up. A registration carries the full description of the held processes, so
+  an empty table fills again after a coordinator restart.
+* A container without a heartbeat for 20 s gets no new processes, and its
+  processes are `lost`. They fail after 2 minutes of silence.
+* One agent owns a `node/container` name. Each agent picks a random instance ID;
+  another instance is refused until the owner has been silent for 20 s, and an
+  owner that lost its name stops.
 * A signal is a job: the coordinator queues it for the node that owns the
   process, and the node delivers it with `proc.signal` (guest PID) — the host
-  never signals a guest. A signal for a process that has not started yet waits
-  on the node and is delivered after the start.
-* Placement load is the larger of the last heartbeat count and the unfinished
-  processes in the table, so a burst of starts spreads out at once.
-* The first terminal state of a process is final. Late or repeated reports do
-  not change it.
-* Every request except `/healthz` needs `X-Distgvx-Token`.
+  never signals a guest. Before a process has a slot, a fatal signal cancels it
+  without a start. During the start, a signal waits and is delivered after it.
+* A terminal state of a process is final. Late or repeated reports do not change
+  it. Output batches are numbered, so a repeated one is not stored twice.
+* Every request except `/healthz` needs `X-Distgvx-Token` and the right
+  `X-Distgvx-Api-Version`.
 
 ## 4. Node agent
 
 Order matters, because gvx applies an irreversible host lockdown inside
 `gvx.New`:
 
-1. Resolve the coordinator address once, and build an HTTP client that always
-   dials that resolved address. After lockdown the agent cannot read the
+1. Resolve the coordinator once, and build an HTTP client that only dials the
+   resolved addresses. After lockdown the agent cannot read the
    resolver configuration, so a late DNS lookup would fail.
 2. Check that every share exists and is writable if it is `rw`.
 3. Create the state directory, the layer cache directory and the control
@@ -100,10 +111,13 @@ Order matters, because gvx applies an irreversible host lockdown inside
    concurrency limit (`-max-procs`). A process over the limit stays `pending`.
 
 If the sandbox stops, the agent exits with an error, so the service manager can
-start a new one.
+start a new one. An agent that stops tells the coordinator, and its processes
+fail at once.
 
 After step 5 the agent opens no files. Logs are batched in memory and sent over
-HTTP; nothing is written to the node's disk.
+HTTP; nothing is written to the node's disk. A batch stays in memory until the
+coordinator took it (`internal/agent/logsink.go`). Above 1 MiB of waiting output
+per process the oldest goes first, and the log says how much is lost.
 
 ## 4a. Containers and stdin
 
@@ -139,11 +153,10 @@ The contract is the **path**, not the bytes:
 
 Read-write binds need a writable metadata directory for gvx hostfs
 (`.gvx_meta`, `.gvx_meta.lock`). The agent passes `-meta-dir`; the NixOS module
-creates it. gvx refuses two shares with one metadata directory, so with several
-read-write shares each one gets a subdirectory of `-meta-dir`, named after its
-path; a single share uses `-meta-dir` itself. A read-write share whose parent is
-not writable by the agent user is refused, because hostfs would fail at mount
-time.
+creates it. gvx refuses two shares with one metadata directory, so each share has
+a subdirectory of `-meta-dir`, named after its path. A read-write share whose
+parent is not writable by the agent user is refused, because hostfs would fail
+at mount time.
 
 The choice of NFSv4.2, and the rejected alternatives, are in
 `docs/RESEARCH.md` Section 7. Consistency rules we rely on:
@@ -159,12 +172,13 @@ The choice of NFSv4.2, and the rejected alternatives, are in
 
 | Failure | Behaviour |
 | --- | --- |
-| Node dies | Its processes are gone. After the 20 s heartbeat window the coordinator stops placing on the node, fails its `running` and `pending` processes with an error, and drops jobs still queued for it. Cluster PIDs are not reused, so `ps` is unambiguous. |
-| Coordinator dies | Running processes keep running; no new PID can be issued, so `run` fails. On restart the table is empty. The nodes see that they are unknown, register again and report their highest PID, and new PIDs start above it. Output and exit reports of the old processes are refused. A process that starts before every node is back can get a PID that an old process on a missing node still has. |
+| Node dies | After 20 s its processes are `lost`, and after 2 minutes they fail. A new agent with the same name makes them fail at once. |
+| Node is cut off for a while | The same, but the processes go on. If it returns within 2 minutes they are `running` again, with their output. If it returns later, it gets the order to kill them, so `failed` is true. |
+| Coordinator restarts | Processes keep running and nodes keep their output and exit reports. They register again within seconds, and `run` and `logs -f` go on for up to a minute. Output that the old coordinator had is gone, and so are finished processes. |
+| Job or report lost on the way | The heartbeat comparison finds it in about 15 s. |
 | Node misses a job (queue full) | The queue is bounded so one slow node cannot stall the coordinator. The process is failed at once with `node queue is full`. |
 | Client disconnects | The process keeps running. `distgvx logs -f PID` reattaches from index 0. |
-| Container (agent) exits | Its processes are gone. The coordinator fails them after the heartbeat window, or as soon as a new agent registers with the same `-name` and `-container`. Jobs that were still queued go to the new agent. |
-| Coordinator unreachable for a short time | The node repeats an exit report for about a minute. Output that it could not send is lost. |
+| Container (agent) stops | It tells the coordinator, and its processes fail at once. |
 
 Residual dependency on the coordinator is deliberate and visible: it is the home
 node for PID allocation, exactly the trade-off Sprite documented.
@@ -190,9 +204,12 @@ node for PID allocation, exactly the trade-off Sprite documented.
   (`debian:stable-slim`) until the cause is known.
 * Shares are the intended escape hatch. A read-write share is a shared directory
   on the host: the guest can write it, and so can every other node's processes.
-* The cluster token is a shared secret over plain HTTP. Put the coordinator
-  behind WireGuard or TLS if the network is not trusted; the API does not
-  terminate TLS itself.
+* The cluster token is a shared secret, and it lets its holder run any command on
+  every node. `serve -tls-cert -tls-key` serves https, and `-ca-file` names the
+  CA on the other side. Without TLS use a trusted network such as WireGuard.
+* The NFS exports of the NixOS module need `no_root_squash`, because the agents
+  run as root. So root on a machine in `nfsServer.clients` is root on the
+  writable shares.
 * `-runtime=host` is not isolated at all. It exists for development and prints
   a warning in `distgvx nodes` only through the backend column.
 
@@ -213,9 +230,7 @@ The patch is small because gVisor lets us own the allocator:
 `PIDNamespace.ReserveTID` sets the next ID and `allocateTID` hands it out. A
 mutex in the sandbox keeps the reservation with the same `CreateProcess` call.
 The reservation fails with `EINVAL` when the number is already in use in the
-sandbox or above `TasksLimit` (65536). The coordinator never reuses a PID, so
-after about 64500 processes the agent stops asking for a projected PID and the
-guest keeps its local one.
+sandbox or above `TasksLimit` (65536). That limit is why cluster PIDs go around.
 
 Ordinary forks in the guest count from low numbers and not from the last
 projected PID, so they stay out of the way of the next cluster PID. After many
@@ -271,6 +286,6 @@ which does not exist. That is a gvx change, not a distgvx change.
 Checkpoint/restore and live migration (gvx supports both, but our writable
 shares are NFS and open-file state must survive the move), shared rootfs
 overlay, coordinator HA, per-process resource limits (one memory/CPU limit per
-sandbox), log persistence across coordinator restarts, a sandbox for RISC-V
+sandbox), persistence of finished processes and their logs, a sandbox for RISC-V
 guests, and interactive stdin: `run -i` sends stdin until EOF (up to 1 MiB), but
 there is no live stream, so a TTY program cannot read after the input ends.

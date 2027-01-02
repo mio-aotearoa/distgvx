@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -231,24 +232,43 @@ func TestLogSinkKeepsARecordThatComesAfterItsGap(t *testing.T) {
 	}
 }
 
-func TestSplitRecords(t *testing.T) {
-	recs := []api.LogRecord{
-		{Stream: "a", Data: []byte("123")},
-		{Stream: "b", Data: []byte("4567890123")},
-		{Stream: "a", Data: []byte("4")},
+func TestTakeCutsBatches(t *testing.T) {
+	s := &logSink{}
+	big := bytes.Repeat([]byte("0123456789"), maxLogPost/4) // 2.5 batches
+	s.pushLocked(api.LogRecord{Stream: "a", Data: big})
+	for range 100000 {
+		s.pushLocked(api.LogRecord{Stream: "a", Data: []byte("x")})
 	}
-	var all string
-	for _, batch := range splitRecords(recs, 4) {
+	var all []byte
+	for batch := s.take(); batch != nil; batch = s.take() {
 		size := 0
 		for _, r := range batch {
-			size += len(r.Data)
-			all += string(r.Data)
+			size += recordCost(r)
+			all = append(all, r.Data...)
 		}
-		if size == 0 || size > 4 {
-			t.Errorf("batch of %d bytes, want 1 to 4", size)
+		if size > maxLogPost {
+			t.Errorf("batch of %d, want at most %d", size, maxLogPost)
 		}
 	}
-	if all != "12345678901234" {
-		t.Errorf("data = %q", all)
+	if !bytes.Equal(all, append(big, bytes.Repeat([]byte("x"), 100000)...)) {
+		t.Errorf("%d bytes came out changed", len(all))
+	}
+	if s.size != 0 || len(s.buf) != 0 {
+		t.Errorf("left: size %d, %d records", s.size, len(s.buf))
+	}
+}
+
+func TestLongOutageDropsTheOldestOutput(t *testing.T) {
+	s := &logSink{}
+	for i := range 40 {
+		s.pushLocked(api.LogRecord{Stream: "a", Data: bytes.Repeat([]byte{byte(i)}, 64<<10)})
+	}
+	s.trim()
+	batch := s.take()
+	if s.lost != 0 || batch[0].Stream != api.StreamSystem || !strings.Contains(string(batch[0].Data), "bytes of output are lost") {
+		t.Errorf("first record = %q %q", batch[0].Stream, batch[0].Data)
+	}
+	if last := batch[len(batch)-1].Data; last[0] != 39 {
+		t.Errorf("the newest output is gone; last is %d", last[0])
 	}
 }

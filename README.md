@@ -150,7 +150,7 @@ printf 'hello\n' | distgvx run -i -- /bin/sh -c 'cat'
 distgvx ps
 distgvx nodes
 distgvx cluster
-distgvx inspect "$DISTGVX_PID"   # one process, as JSON
+distgvx inspect 1001             # one process, as JSON
 ```
 
 ## NixOS
@@ -168,11 +168,22 @@ Coordinator (`head`):
     enable = true;
     role = "coordinator";
     listen = "0.0.0.0:7777";
-    openFirewall = true;              # plain HTTP: only on a trusted network
-    token = "change-me";
+    openFirewall = true;
+    tls.certFile = "/var/lib/distgvx/cert.pem";   # without tls the token is sent in plain text
+    tls.keyFile = "/var/lib/distgvx/key.pem";
     nfsServer.enable = true;          # exports /nix ro, /srv/home rw, /srv/workspace rw
+    nfsServer.clients = [ "10.0.0.0/24" ];        # only the nodes: they are root on the shares
   };
 }
+```
+
+The coordinator writes a new token to `/var/lib/distgvx/token` on its first
+start. Copy that file to the same path on every node, readable only by root. For
+a certificate of your own, without a public CA:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=head \
+  -addext subjectAltName=DNS:head -keyout key.pem -out cert.pem
 ```
 
 Node (`worker1`):
@@ -183,8 +194,8 @@ Node (`worker1`):
   services.distgvx = {
     enable = true;
     role = "node";
-    coordinatorUrl = "http://head:7777";
-    token = "change-me";
+    coordinatorUrl = "https://head:7777";
+    tls.caFile = "/var/lib/distgvx/cert.pem";     # a copy of the coordinator's cert.pem
     shares.nix = { enable = true; server = "head"; };        # /nix ro, local_lock=all, fsc
     shares.writable = [
       { server = "head"; export = "/srv/home"; mountpoint = "/home"; }
@@ -204,6 +215,17 @@ Why NFSv4.2 for both kinds of share:
 * Writable shares use NFS close-to-open consistency. Do not put a database on
   them; use a local directory for that.
 
+## Upgrading from 0.1
+
+* Upgrade all machines together: the API version is now 2 and is enforced.
+* NixOS: set `nfsServer.clients`; the exports are no longer open to everybody.
+  The default `tokenFile` moved from `/run/distgvx/token`, which a reboot
+  deletes, to `/var/lib/distgvx/token`. Copy the token on the nodes.
+* Two agents with one name and container no longer share the work: the second
+  one waits until the first is gone.
+* The metadata of a read-write share moves to a subdirectory of `-meta-dir`. The
+  agent does this itself when there is one such share.
+
 ## Layout
 
 | Path | What it is |
@@ -214,6 +236,7 @@ Why NFSv4.2 for both kinds of share:
 | `internal/agent/runtime.go` | gvx sandbox runtime (default) and host runtime (dev only) |
 | `internal/api` | wire types |
 | `nix/module.nix` | NixOS module: services, NFS mounts, `/nix` read-only share |
+| `nix/vm-test.nix` | boots the NixOS module in two VMs (part of `nix flake check`, needs KVM) |
 | `nix/darwin-module.nix` | nix-darwin module: launchd services, NFS mounts for macOS |
 | `patches/gvx/` | patch series on top of gvx (see `patches/gvx/README.md`) |
 | `docs/RESEARCH.md` | literature review and design decisions |
@@ -222,7 +245,8 @@ Why NFSv4.2 for both kinds of share:
 ## Limits (read this)
 
 * **The cluster PID needs the patched gvx.** `nix build .#distgvx` includes
-  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID. A plain `go build` uses the gvx module version and the guest keeps local PIDs;
+  patch `patches/gvx/0001`, so `getpid()` returns the cluster PID. A plain
+  `go build` uses the gvx module version and the guest keeps local PIDs;
   `$DISTGVX_PID` still carries the cluster PID there. Patch `0002` also orders
   `logs`: without it, stdout and stderr can interleave out of order.
 * One container per node agent. A machine that needs two containers starts two
@@ -231,11 +255,15 @@ Why NFSv4.2 for both kinds of share:
   Containers share the host filesystem mounts but not the rootfs, the PID
   namespace or the network namespace. Each agent has its own `-max-procs`.
 * The coordinator keeps the process table and logs in memory (1 MiB log ring per
-  process), and only the last 1024 finished processes. A coordinator restart
-  loses the table; running processes keep running and the nodes register again,
-  but `ps`, `kill` and `logs` no longer know the old PIDs.
-* A cluster PID above 65536, the gVisor task limit, is not the PID inside the
-  sandbox: the guest then has a local PID. Use `$DISTGVX_PID` there.
+  process), and only the last 1024 finished processes. After a restart the nodes
+  report what they still run, so `ps`, `kill`, `logs`, `run` and the exit status
+  go on working for those processes. Their earlier output and the finished
+  processes are gone from the table.
+* Cluster PIDs go around between 1001 and 65535, as on one machine. Start the
+  coordinator with `-pid-file` to continue after a restart; the NixOS and
+  nix-darwin modules do.
+* All machines need the same API version. A mismatch gives a clear error. Plain
+  `curl` needs the headers `X-Distgvx-Token` and `X-Distgvx-Api-Version: 2`.
 * `distgvx node -runtime=host` runs processes directly on the host. It is for
   development on machines where gvx cannot run. It gives **no isolation**.
 * `distgvx run -i` sends stdin until EOF, up to 1 MiB, then closes it. There is

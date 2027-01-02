@@ -65,7 +65,7 @@
         pkgs.buildGoModule (
           {
             pname = "distgvx";
-            version = "0.1.0";
+            version = "0.2.0";
             src = self;
             inherit vendorHash;
             preBuild = ''
@@ -123,7 +123,7 @@
           distgvx-riscv64 =
             (pkgs.pkgsCross.riscv64.buildGoModule {
               pname = "distgvx";
-              version = "0.1.0";
+              version = "0.2.0";
               src = self;
               subPackages = [ "cmd/distgvx" ];
               inherit vendorHash;
@@ -229,6 +229,11 @@
           };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # Two NixOS machines that run the module. Needs KVM on the builder.
+          nixos-module = pkgs.testers.runNixOSTest (
+            import ./nix/vm-test.nix { module = self.nixosModules.default; }
+          );
+
           # The unit tests that come with patches/gvx. `go test ./...` for
           # distgvx never builds them, because gvx is vendored and its tests are
           # dropped. Run the patched gvx tests here, so `nix flake check` covers

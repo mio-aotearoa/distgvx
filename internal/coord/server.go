@@ -1,10 +1,12 @@
 package coord
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -17,6 +19,9 @@ import (
 // maxBodyBytes caps every inbound JSON body.
 const maxBodyBytes = 4 << 20
 
+// maxRegisterBytes caps a registration, which can describe many processes.
+const maxRegisterBytes = 64 << 20
+
 // Handler returns the coordinator HTTP API.
 func Handler(st *Store, coordinator string) http.Handler {
 	h := &handler{st: st, coordinator: coordinator}
@@ -26,6 +31,7 @@ func Handler(st *Store, coordinator string) http.Handler {
 	// Node IDs contain a slash (name/container), so the heartbeat names its
 	// node in the query string instead of the path.
 	mux.HandleFunc("POST /v1/nodes/heartbeat", h.heartbeat)
+	mux.HandleFunc("POST /v1/nodes/leave", h.leave)
 	mux.HandleFunc("GET /v1/jobs", h.jobs)
 	mux.HandleFunc("POST /v1/processes", h.start)
 	mux.HandleFunc("GET /v1/processes", h.list)
@@ -47,13 +53,22 @@ type handler struct {
 func (h *handler) auth(next http.Handler) http.Handler {
 	token := h.st.Token()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || token == "" {
+		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		got := r.Header.Get(api.TokenHeader)
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		if token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			writeJSON(w, http.StatusUnauthorized, api.Error{Error: "bad or missing cluster token"})
+			return
+		}
+		if v := r.Header.Get(api.VersionHeader); v != strconv.Itoa(api.APIVersion) {
+			if v == "" {
+				v = "no version"
+			}
+			writeJSON(w, http.StatusBadRequest, api.Error{Error: fmt.Sprintf(
+				"the coordinator needs API version %d in %s, got %s; use the same distgvx version everywhere",
+				api.APIVersion, api.VersionHeader, v)})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -65,15 +80,20 @@ func (h *handler) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) register(w http.ResponseWriter, r *http.Request) {
-	var n api.Node
-	if !decode(w, r, &n) {
+	var reg api.Registration
+	if !decodeMax(w, r, &reg, maxRegisterBytes) {
 		return
 	}
-	if strings.TrimSpace(n.Name) == "" {
+	if strings.TrimSpace(reg.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, api.Error{Error: "node name is required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, h.st.Register(n))
+	n, err := h.st.Register(reg.Node, reg.Processes)
+	if err != nil {
+		writeNodeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, n)
 }
 
 func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -81,24 +101,43 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &hb) {
 		return
 	}
-	id := r.URL.Query().Get("node")
-	if id == "" {
-		writeJSON(w, http.StatusBadRequest, api.Error{Error: "node is required"})
+	q := r.URL.Query()
+	reply, err := h.st.Heartbeat(q.Get("node"), q.Get("instance"), hb)
+	if err != nil {
+		writeNodeError(w, err)
 		return
 	}
-	if !h.st.Heartbeat(id, hb) {
-		writeJSON(w, http.StatusNotFound, api.Error{Error: "unknown node"})
+	writeJSON(w, http.StatusOK, reply)
+}
+
+func (h *handler) leave(w http.ResponseWriter, r *http.Request) {
+	var req api.LeaveRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	q := r.URL.Query()
+	if err := h.st.Leave(q.Get("node"), q.Get("instance"), req.Reason); err != nil {
+		writeNodeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// writeNodeError answers an agent. It registers again after a 404 and stops
+// after a 409.
+func writeNodeError(w http.ResponseWriter, err error) {
+	code := http.StatusNotFound
+	switch {
+	case errors.Is(err, errInstance):
+		code = http.StatusConflict
+	case errors.Is(err, errNoNodeID):
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, api.Error{Error: err.Error()})
+}
+
 func (h *handler) jobs(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node")
-	if nodeID == "" {
-		writeJSON(w, http.StatusBadRequest, api.Error{Error: "node is required"})
-		return
-	}
 	wait := 25 * time.Second
 	if raw := r.URL.Query().Get("wait"); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= time.Minute {
@@ -107,13 +146,13 @@ func (h *handler) jobs(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wait)
 	defer cancel()
-	job, err := h.st.WaitJob(ctx, nodeID)
+	job, err := h.st.WaitJob(ctx, nodeID, r.URL.Query().Get("instance"))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeJSON(w, http.StatusNotFound, api.Error{Error: err.Error()})
+		writeNodeError(w, err)
 		return
 	}
 	// The node may have gone away while the job was taken from the queue. Put
@@ -159,7 +198,7 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) started(w http.ResponseWriter, r *http.Request) {
-	pid, ok := pidOf(w, r)
+	pid, ok := h.reportedPID(w, r)
 	if !ok {
 		return
 	}
@@ -175,7 +214,7 @@ func (h *handler) started(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) exit(w http.ResponseWriter, r *http.Request) {
-	pid, ok := pidOf(w, r)
+	pid, ok := h.reportedPID(w, r)
 	if !ok {
 		return
 	}
@@ -191,7 +230,7 @@ func (h *handler) exit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) postLogs(w http.ResponseWriter, r *http.Request) {
-	pid, ok := pidOf(w, r)
+	pid, ok := h.reportedPID(w, r)
 	if !ok {
 		return
 	}
@@ -199,7 +238,15 @@ func (h *handler) postLogs(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &recs) {
 		return
 	}
-	h.st.AppendLog(pid, recs)
+	batch, err := strconv.ParseInt(cmp.Or(r.URL.Query().Get("batch"), "0"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, api.Error{Error: "bad batch number"})
+		return
+	}
+	if !h.st.AppendLog(pid, batch, recs) {
+		writeJSON(w, http.StatusNotFound, api.Error{Error: "unknown pid"})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -256,6 +303,21 @@ func (h *handler) cluster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.st.Cluster(h.coordinator))
 }
 
+// reportedPID is pidOf for a report of a node. PIDs are used again after a
+// while, so a late report must not touch the process of another node.
+func (h *handler) reportedPID(w http.ResponseWriter, r *http.Request) (int32, bool) {
+	pid, ok := pidOf(w, r)
+	if !ok {
+		return 0, false
+	}
+	node := r.URL.Query().Get("node")
+	if p, found := h.st.Process(pid); found && node != "" && p.NodeID != node {
+		writeJSON(w, http.StatusConflict, api.Error{Error: "the pid belongs to another node"})
+		return 0, false
+	}
+	return pid, true
+}
+
 func pidOf(w http.ResponseWriter, r *http.Request) (int32, bool) {
 	n, err := strconv.ParseInt(r.PathValue("pid"), 10, 32)
 	if err != nil || n <= 0 {
@@ -266,7 +328,11 @@ func pidOf(w http.ResponseWriter, r *http.Request) (int32, bool) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	body := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	return decodeMax(w, r, v, maxBodyBytes)
+}
+
+func decodeMax(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	body := http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(body)
 	if err := dec.Decode(v); err != nil {
 		if errors.Is(err, io.EOF) {

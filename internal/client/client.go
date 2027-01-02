@@ -4,11 +4,15 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gfire-sigs/distgvx/internal/api"
 )
@@ -20,13 +24,24 @@ type Client struct {
 	HTTP  *http.Client
 }
 
-// New returns a client for base, for example http://127.0.0.1:7777.
-func New(base, token string) *Client {
+// New returns a client for base, for example http://127.0.0.1:7777. conf is for
+// an https base; nil uses the system roots.
+func New(base, token string, conf *tls.Config) *Client {
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
-	return &Client{Base: strings.TrimRight(base, "/"), Token: token, HTTP: &http.Client{}}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = conf
+	return &Client{Base: strings.TrimRight(base, "/"), Token: token, HTTP: &http.Client{Transport: tr}}
 }
+
+// StatusError is an error answer of the coordinator.
+type StatusError struct {
+	Code    int
+	Message string
+}
+
+func (e *StatusError) Error() string { return e.Message }
 
 // Start places a new process.
 func (c *Client) Start(ctx context.Context, req api.StartRequest) (api.Process, error) {
@@ -59,6 +74,56 @@ func (c *Client) Logs(ctx context.Context, pid int32, from int, wait bool) (api.
 	var page api.LogPage
 	err := c.do(ctx, http.MethodGet, path, nil, &page)
 	return page, err
+}
+
+// followPatience is how long Follow waits for a coordinator that stopped
+// answering, and followCall bounds one read, which the coordinator answers
+// within 25 s. Both are variables for the tests.
+var (
+	followPatience = time.Minute
+	followCall     = 40 * time.Second
+)
+
+// Follow passes the output of a process to emit until the process ends, and
+// returns the last page. It survives a coordinator restart: the process goes on
+// without the coordinator, and its node reports it again.
+func (c *Client) Follow(ctx context.Context, pid int32, emit func([]api.LogRecord)) (api.LogPage, error) {
+	from := 0
+	epoch := ""
+	var failingSince time.Time
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, followCall)
+		page, err := c.Logs(callCtx, pid, from, true)
+		cancel()
+		if err != nil {
+			var se *StatusError
+			final := errors.As(err, &se) && se.Code != http.StatusNotFound && se.Code < 500
+			if failingSince.IsZero() {
+				failingSince = time.Now()
+			}
+			// Without one good page this is a wrong PID or a wrong address.
+			if final || epoch == "" || ctx.Err() != nil || time.Since(failingSince) > followPatience {
+				return page, err
+			}
+			select {
+			case <-ctx.Done():
+				return page, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
+		failingSince = time.Time{}
+		if epoch != "" && page.Epoch != epoch {
+			// Another coordinator numbered these records. Read all of them.
+			epoch, from = page.Epoch, 0
+			continue
+		}
+		epoch, from = page.Epoch, page.Next
+		emit(page.Records)
+		if page.Done {
+			return page, nil
+		}
+	}
 }
 
 // Signal delivers a POSIX signal to a process.
@@ -97,6 +162,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set(api.VersionHeader, strconv.Itoa(api.APIVersion))
 	if c.Token != "" {
 		req.Header.Set(api.TokenHeader, c.Token)
 	}
@@ -109,9 +175,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	if resp.StatusCode >= 300 {
 		var e api.Error
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return fmt.Errorf("%s", e.Error)
+			return &StatusError{resp.StatusCode, e.Error}
 		}
-		return fmt.Errorf("%s", strings.TrimSpace(string(raw)))
+		return &StatusError{resp.StatusCode, strings.TrimSpace(string(raw))}
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

@@ -57,7 +57,13 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 		return nil, err
 	}
 
-	metaDirs := shareMetaDirs(cfg.MetaDir, cfg.Shares)
+	var metaDirs map[string]string
+	if cfg.MetaDir != "" {
+		var err error
+		if metaDirs, err = shareMetaDirs(cfg.MetaDir, cfg.Shares); err != nil {
+			return nil, fmt.Errorf("share metadata: %w", err)
+		}
+	}
 	mounts := make([]gvx.Mount, 0, len(cfg.Shares))
 	for _, sh := range cfg.Shares {
 		m := gvx.Mount{
@@ -66,11 +72,8 @@ func NewGvxRuntime(ctx context.Context, cfg SandboxConfig) (Runtime, error) {
 			GuestPath: sh.Path,
 			ReadOnly:  sh.Mode == "ro",
 		}
-		if !m.ReadOnly && cfg.MetaDir != "" {
+		if !m.ReadOnly {
 			m.MetaDir = metaDirs[sh.Path]
-			if err := os.MkdirAll(m.MetaDir, 0o755); err != nil {
-				return nil, fmt.Errorf("metadata directory of share %s: %w", sh.Path, err)
-			}
 		}
 		mounts = append(mounts, m)
 	}
